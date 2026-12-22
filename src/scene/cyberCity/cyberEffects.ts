@@ -11,6 +11,7 @@ export const CyberPostShader = {
     tDiffuse: { value: null },
     uTime: { value: 0 },
     uGlitch: { value: 0 },
+    uDof: { value: 0.1 },
     uReducedMotion: { value: 0 },
   },
   vertexShader: /* glsl */ `
@@ -24,6 +25,7 @@ export const CyberPostShader = {
     uniform sampler2D tDiffuse;
     uniform float uTime;
     uniform float uGlitch;
+    uniform float uDof;
     uniform float uReducedMotion;
     varying vec2 vUv;
 
@@ -34,6 +36,7 @@ export const CyberPostShader = {
     void main() {
       vec2 uv = vUv;
       float g = uReducedMotion > 0.5 ? 0.0 : uGlitch;
+      float dof = uReducedMotion > 0.5 ? 0.0 : clamp(uDof, 0.0, 1.0);
 
       // Triggered horizontal slice shift during intro skip / teleport / discovery
       if (g > 0.005) {
@@ -53,6 +56,21 @@ export const CyberPostShader = {
       float gr = texture2D(tDiffuse, uv).g;
       float b = texture2D(tDiffuse, uv + dir * ca).b;
       vec3 col = vec3(r, gr, b);
+
+      // Subtle optical periphery depth of field (keeps central subject & text sharp)
+      if (dof > 0.02) {
+        float ringMask = smoothstep(0.28, 0.92, length(dir * vec2(1.05, 1.25)));
+        float rad = dof * ringMask * 0.0042;
+        if (rad > 0.0002) {
+          vec3 blur = (
+            texture2D(tDiffuse, uv + vec2(rad, 0.0)).rgb +
+            texture2D(tDiffuse, uv - vec2(rad, 0.0)).rgb +
+            texture2D(tDiffuse, uv + vec2(0.0, rad)).rgb +
+            texture2D(tDiffuse, uv - vec2(0.0, rad)).rgb
+          ) * 0.25;
+          col = mix(col, blur, ringMask * dof * 0.78);
+        }
+      }
 
       // Gentle optical vignette pulling focus toward the neon plaza
       float vig = 1.0 - smoothstep(0.42, 1.08, length(dir * vec2(1.18, 1.05)));

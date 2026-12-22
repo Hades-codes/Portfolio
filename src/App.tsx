@@ -92,6 +92,7 @@ export function App() {
       setAboutOpen(false);
       setActiveProject(proj);
       engineRef.current?.focusOnStation(proj.slug, false);
+      engineRef.current?.enterFocusForStation(proj.slug);
       engineRef.current?.markVisited(proj.slug);
       window.history.pushState({}, '', `/works/${proj.slug}`);
     },
@@ -102,6 +103,7 @@ export function App() {
     uiAudio.playTransition(-1);
     setActiveProject(null);
     setAboutOpen(false);
+    engineRef.current?.exitFocus();
     if (window.location.pathname !== '/') {
       window.history.pushState({}, '', '/');
     }

@@ -121,11 +121,34 @@
   animation: cyber-bar-sweep 1.6s linear infinite;
 }
 
+/* Holographic panel vertical materialize laser sweep */
+@keyframes holo-scan-sweep {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.9;
+  }
+  88% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translateY(1000%);
+    opacity: 0;
+  }
+}
+
+.holo-scan-line {
+  animation: holo-scan-sweep 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .crt-scanlines {
     opacity: 0.18;
   }
-  .cyber-sweep {
+  .cyber-sweep,
+  .holo-scan-line {
     animation: none;
   }
 }

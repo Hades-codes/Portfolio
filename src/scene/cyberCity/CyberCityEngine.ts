@@ -32,6 +32,19 @@ import {
   createHoloBillboardMaterial,
 } from './cyberCityShaders';
 import {
+  createAmbientAtmosphere,
+  type AmbientAtmosphereHandle,
+} from './particles/ambientAtmosphere';
+import {
+  AMBIENT_SPARK_POINTS,
+  createVolumetricAtmosphere,
+  type VolumetricAtmosphereHandle,
+} from './environment/environmentalAnimations';
+import {
+  createCinematicCameraController,
+  type CinematicCameraController,
+} from './camera/cinematicCamera';
+import {
   createHeroCenterBillboardTexture,
   createKeycapTexture,
   createMatrixBillboardTexture,
@@ -76,7 +89,6 @@ export interface CyberCityStats {
 }
 
 const _tmpVecA = new THREE.Vector3();
-const _tmpVecB = new THREE.Vector3();
 const _moveDir = new THREE.Vector3();
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -130,9 +142,15 @@ export class CyberCityEngine {
   private sharedBadges: { red: THREE.CanvasTexture; blue: THREE.CanvasTexture; dispose: () => void };
   private holoMaterials: THREE.ShaderMaterial[] = [];
   private billboardGroup: THREE.Group;
+  private floatingBillboards: Array<{ mesh: THREE.Mesh; baseY: number; phase: number; speed: number }> = [];
   private tutorialGroup: THREE.Group;
-  private particles!: THREE.Points;
+  private ambientAtmosphere: AmbientAtmosphereHandle;
+  private volumetricAtmosphere: VolumetricAtmosphereHandle;
   private ambientNeonLights: THREE.PointLight[] = [];
+  private baseLightIntensities: number[] = [];
+  private stationActiveLevels: number[] = [0, 0, 0, 0, 0, 0];
+  private playerMoveFactor = 0;
+  private ambientSparkTimer = 2.6;
 
   private playerPos = new THREE.Vector3(0, 0, 10.6);
   private playerVelY = 0;
@@ -150,6 +168,17 @@ export class CyberCityEngine {
   private parallaxX = 0;
   private parallaxY = 0;
 
+  private cinematicCam: CinematicCameraController = createCinematicCameraController();
+  private hoveredStationId: string | null = null;
+  private lastHoverRaycast = 0;
+  private hoverParticleCooldown = 0;
+  private lastMoveDirX = 0;
+  private lastMoveDirZ = 0;
+  private lastMoveFwd = 0;
+  private lastMoveLat = 0;
+  private cameraGlanceTimer = 6.5;
+  private cameraGlanceActive = 0;
+  private targetFov = 54.0;
   private isDragging = false;
   private dragMoved = false;
   private lastPointerX = 0;
@@ -265,18 +294,27 @@ export class CyberCityEngine {
     this.scene.add(this.billboardGroup);
     this.buildCyberCitySkyline();
     this.buildHolographicBillboards();
-    this.buildAtmosphereParticles();
+
+    // 6b. GPU atmospheric particles & soft red/cyan volumetric illumination washes
+    this.ambientAtmosphere = createAmbientAtmosphere(this.isSoftwareGl);
+    this.scene.add(this.ambientAtmosphere.object);
+
+    this.volumetricAtmosphere = createVolumetricAtmosphere();
+    this.scene.add(this.volumetricAtmosphere.group);
 
     callbacks.onLoadProgress(72);
 
     // 7. Interactive 6 Exhibition Stations (5 projects + About shrine)
     this.sharedBadges = createSharedGuardianBadges();
     const metas = buildStationMetas();
-    metas.forEach((meta) => {
+    metas.forEach((meta, idx) => {
       const station = createCyberStation(meta, this.sharedBadges.red, this.sharedBadges.blue);
       this.stations.push(station);
       this.holoMaterials.push(station.screenMat);
       this.scene.add(station.group);
+      if (idx < 6) {
+        this.reflectorMat.uniforms.uStationPos.value[idx].copy(meta.position);
+      }
     });
 
     // 8. Playable Avatar (starts facing viewer in center foreground for intro!)
@@ -410,6 +448,7 @@ export class CyberCityEngine {
       pl.position.set(x, y, z);
       this.scene.add(pl);
       this.ambientNeonLights.push(pl);
+      this.baseLightIntensities.push(intensity);
     });
   }
 
@@ -606,6 +645,13 @@ export class CyberCityEngine {
       mesh.position.set(x, y, z);
       mesh.rotation.y = rotY;
       this.billboardGroup.add(mesh);
+      const idx = this.floatingBillboards.length;
+      this.floatingBillboards.push({
+        mesh,
+        baseY: y,
+        phase: idx * 1.17,
+        speed: 0.42 + (idx % 4) * 0.11,
+      });
     };
 
     // Monumental central hero billboard behind the project arc
@@ -629,50 +675,6 @@ export class CyberCityEngine {
     placeSign(signD, 2.9, 8.8, 21.0, 10.2, -12.5, -0.72, 0xffffff, 0.92);
     placeSign(signA, 2.4, 7.2, 20.6, 7.4, 6.8, -1.22, 0xffffff, 0.88);
     placeSign(signB, 2.4, 7.2, -20.4, 7.2, 5.4, 1.24, 0xffffff, 0.88);
-  }
-
-  private buildAtmosphereParticles() {
-    const count = this.isSoftwareGl ? 180 : 420;
-    const positions = new Float32Array(count * 3);
-    const colors = new Float32Array(count * 3);
-    const palette = [
-      new THREE.Color(0x22d3ee),
-      new THREE.Color(0xa855f7),
-      new THREE.Color(0xff0033),
-      new THREE.Color(0xec4899),
-      new THREE.Color(0xe0f2fe),
-    ];
-
-    let seed = 881;
-    const rand = () => {
-      seed = (seed * 16807) % 2147483647;
-      return (seed - 1) / 2147483646;
-    };
-
-    for (let i = 0; i < count; i++) {
-      positions[i * 3] = (rand() - 0.5) * 62;
-      positions[i * 3 + 1] = 0.6 + rand() * 24;
-      positions[i * 3 + 2] = -28 + rand() * 52;
-      const col = palette[Math.floor(rand() * palette.length)];
-      colors[i * 3] = col.r;
-      colors[i * 3 + 1] = col.g;
-      colors[i * 3 + 2] = col.b;
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    const mat = new THREE.PointsMaterial({
-      size: this.isSoftwareGl ? 0.16 : 0.13,
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.72,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    this.particles = new THREE.Points(geo, mat);
-    this.scene.add(this.particles);
-    this.extraDisposables.push(geo, mat);
   }
 
   private buildTutorialKeycaps(): THREE.Group {
@@ -767,9 +769,37 @@ export class CyberCityEngine {
     this.fxPool.spawnSparks(this.playerPos.x, 0.6, this.playerPos.z, st.meta.accentHex, 10);
 
     if (openModal) {
+      this.enterFocusForStation(stationId);
       this.markVisited(stationId);
       this.callbacks.onSelectStation(st.meta);
     }
+  }
+
+  public enterFocusForStation(stationId: string) {
+    const st = this.stations.find((s) => s.meta.id === stationId);
+    if (!st) return;
+    this.cinematicCam.enterProjectFocus(
+      st.meta.position,
+      st.meta.facingAngle,
+      { camYaw: this.camYaw, camPitch: this.camPitch, camDist: this.camDist },
+      this.camera.position,
+      this.curLookAt,
+    );
+    // Gently orient avatar toward the focused hologram
+    this.playerYaw = Math.atan2(
+      st.meta.position.x - this.playerPos.x,
+      st.meta.position.z - this.playerPos.z,
+    );
+  }
+
+  public exitFocus() {
+    const snap = this.cinematicCam.exitProjectFocus();
+    if (snap) {
+      this.camYaw = snap.camYaw;
+      this.camPitch = snap.camPitch;
+      this.camDist = snap.camDist;
+    }
+    this.triggerGlitch(0.32);
   }
 
   public setVirtualInput(partial: Partial<VirtualInputState>) {
@@ -810,6 +840,7 @@ export class CyberCityEngine {
     if (st) {
       st.setVisited(true);
       this.triggerGlitch(0.55);
+      this.avatar.triggerReaction(this.visitedIds.size >= this.stations.length ? 'celebrate' : 'discover');
       this.fxPool.spawnShockwave(st.meta.position.x, st.meta.position.z, '#22D3EE', 6.4, 0.9);
       this.fxPool.spawnSparks(st.meta.position.x, 1.8, st.meta.position.z, '#22D3EE', 18);
     }
@@ -910,7 +941,36 @@ export class CyberCityEngine {
     this.parallaxX = (e.clientX / w) * 2 - 1;
     this.parallaxY = (e.clientY / h) * 2 - 1;
 
-    if (!this.isDragging || this.modalOpen) return;
+    if (!this.isDragging || this.modalOpen) {
+      // Throttled cheap raycast against station proxy cylinders for hologram hover laser & particles
+      if (!this.modalOpen && !this.isDragging) {
+        const nowMs = performance.now();
+        if (nowMs - this.lastHoverRaycast > 55) {
+          this.lastHoverRaycast = nowMs;
+          const rect = this.renderer.domElement.getBoundingClientRect();
+          this.pointerNdc.x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+          this.pointerNdc.y = -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+          this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+          const proxies = this.stations.map((s) => s.hitProxy);
+          const hits = this.raycaster.intersectObjects(proxies, false);
+          const nextHoverId = hits.length > 0 ? String(hits[0].object.userData.stationId || '') : null;
+          if (nextHoverId !== this.hoveredStationId) {
+            this.hoveredStationId = nextHoverId;
+            this.renderer.domElement.style.cursor = nextHoverId ? 'pointer' : '';
+            if (nextHoverId && !this.reducedMotion && this.hoverParticleCooldown <= 0) {
+              const st = this.stations.find((s) => s.meta.id === nextHoverId);
+              if (st) {
+                this.hoverParticleCooldown = 0.35;
+                this.fxPool.spawnSparks(st.meta.position.x, 2.2, st.meta.position.z, st.meta.accentHex, 6);
+                this.avatar.triggerReaction('curious');
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+
     const dx = e.clientX - this.lastPointerX;
     const dy = e.clientY - this.lastPointerY;
     if (Math.abs(dx) > 2 || Math.abs(dy) > 2) this.dragMoved = true;
@@ -940,10 +1000,15 @@ export class CyberCityEngine {
       const st = this.stations.find((s) => s.meta.id === id);
       if (st) {
         if (this.phase === 'intro') this.skipIntro();
+        this.enterFocusForStation(st.meta.id);
         this.markVisited(st.meta.id);
         this.callbacks.onSelectStation(st.meta);
+        return;
       }
     }
+
+    // Playful companion reaction when clicking in the open plaza
+    this.avatar.triggerReaction('click');
   }
 
   private onWheel(e: WheelEvent) {
@@ -1016,6 +1081,7 @@ export class CyberCityEngine {
     if (fwd !== 0 || side !== 0) {
       // Returning to explore mode automatically if user starts walking during Works/About view
       if (this.navMode !== 'explore') this.navMode = 'explore';
+      if (this.cinematicCam.state.focusStationActive) this.exitFocus();
 
       this.camera.getWorldDirection(_forward);
       _forward.y = 0;
@@ -1031,9 +1097,18 @@ export class CyberCityEngine {
 
       this.playerPos.x += _moveDir.x * moveSpeed * dt;
       this.playerPos.z += _moveDir.z * moveSpeed * dt;
+      this.lastMoveDirX = _moveDir.x;
+      this.lastMoveDirZ = _moveDir.z;
+      this.lastMoveFwd = fwd;
+      this.lastMoveLat = side;
 
       // Turn avatar cleanly along movement direction
       this.playerYaw = Math.atan2(_moveDir.x, _moveDir.z);
+    } else {
+      this.lastMoveDirX = THREE.MathUtils.damp(this.lastMoveDirX, 0, 6, dt);
+      this.lastMoveDirZ = THREE.MathUtils.damp(this.lastMoveDirZ, 0, 6, dt);
+      this.lastMoveFwd = THREE.MathUtils.damp(this.lastMoveFwd, 0, 8, dt);
+      this.lastMoveLat = THREE.MathUtils.damp(this.lastMoveLat, 0, 8, dt);
     }
 
     // Clamp to circular open plaza perimeter
@@ -1091,6 +1166,8 @@ export class CyberCityEngine {
     const horizSpeed = fwd !== 0 || side !== 0 ? 6.5 : 0;
     this.isSprinting =
       horizSpeed > 0 && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const targetMoveFactor = horizSpeed > 0 ? (this.isSprinting ? 1.0 : 0.72) : 0.0;
+    this.playerMoveFactor = THREE.MathUtils.damp(this.playerMoveFactor, targetMoveFactor, 6.5, dt);
     if (horizSpeed > 0 && !this.reducedMotion) {
       this.trailCooldown -= dt;
       if (this.trailCooldown <= 0) {
@@ -1104,19 +1181,90 @@ export class CyberCityEngine {
       }
     }
 
+    // Occasional idle glance toward camera; otherwise track cursor or nearby hologram
+    let lookX = this.parallaxX;
+    let lookY = -this.parallaxY;
+    if (horizSpeed < 0.1 && !this.reducedMotion) {
+      this.cameraGlanceTimer -= dt;
+      if (this.cameraGlanceTimer <= 0) {
+        this.cameraGlanceActive = 1.6;
+        this.cameraGlanceTimer = 7.5 + Math.random() * 5.0;
+      }
+      if (this.cameraGlanceActive > 0) {
+        this.cameraGlanceActive -= dt;
+        lookX = this.parallaxX * 0.3;
+        lookY = 0.25;
+      }
+    }
+    if (this.activeNearbyId) {
+      const nearSt = this.stations.find((s) => s.meta.id === this.activeNearbyId);
+      if (nearSt) {
+        const dx = nearSt.meta.position.x - this.playerPos.x;
+        const dz = nearSt.meta.position.z - this.playerPos.z;
+        const angToSt = Math.atan2(dx, dz);
+        let rel = angToSt - this.avatarDisplayYaw;
+        while (rel > Math.PI) rel -= Math.PI * 2;
+        while (rel < -Math.PI) rel += Math.PI * 2;
+        lookX = THREE.MathUtils.clamp(rel * 1.15, -1, 1);
+        lookY = 0.38;
+      }
+    }
+
     this.avatar.group.position.copy(this.playerPos);
     this.avatar.group.rotation.y = this.avatarDisplayYaw;
-    this.avatar.update(this.elapsed, dt, horizSpeed, this.airborne, this.landingSquash);
+    this.avatar.update({
+      elapsed: this.elapsed,
+      dt,
+      speed: horizSpeed,
+      moveForward: this.lastMoveFwd,
+      moveLateral: this.lastMoveLat,
+      isSprinting: this.isSprinting,
+      airborne: this.airborne,
+      velY: this.playerVelY,
+      landingSquash: this.landingSquash,
+      lookX,
+      lookY,
+      reducedMotion: this.reducedMotion,
+    });
   }
 
   private updateCamera(dt: number) {
+    let desiredDof = 0.1;
+
     if (this.phase === 'intro') {
-      // Moody SAMSY-inspired intro framing: low reflective shot facing the cute avatar + floating red keycaps
-      this.targetCamPos.set(this.parallaxX * 0.65, 2.35 - this.parallaxY * 0.25, 17.6);
-      this.targetLookAt.set(0, 1.55, 10.6);
+      // Multi-stage cinematic intro: close-up glowing eyes -> pull-back -> full city reveal
+      this.targetFov = this.cinematicCam.computeIntroShot(
+        this.playerPos,
+        this.parallaxX,
+        this.parallaxY,
+        this.reducedMotion,
+        dt,
+        this.targetCamPos,
+        this.targetLookAt,
+      );
+      desiredDof = this.cinematicCam.state.targetDof;
       this.avatar.group.position.copy(this.playerPos);
       this.avatar.group.rotation.y = 0;
-      this.avatar.update(this.elapsed, dt, 0, false, 0);
+      this.avatar.update({
+        elapsed: this.elapsed,
+        dt,
+        speed: 0,
+        moveForward: 0,
+        moveLateral: 0,
+        isSprinting: false,
+        airborne: false,
+        velY: 0,
+        landingSquash: 0,
+        lookX: this.parallaxX * 0.85,
+        lookY: -this.parallaxY * 0.65,
+        reducedMotion: this.reducedMotion,
+      });
+    } else if (this.cinematicCam.state.focusStationActive) {
+      // Smooth zoomed cinematic focus shot on the selected holographic project display
+      this.targetCamPos.copy(this.cinematicCam.state.focusPos);
+      this.targetLookAt.copy(this.cinematicCam.state.focusLookAt);
+      this.targetFov = this.cinematicCam.state.focusFov;
+      desiredDof = this.cinematicCam.state.targetDof;
     } else if (this.navMode === 'works') {
       // Sweeping exhibition showcase framing the semicircular row of 5 project shrines
       const idx = THREE.MathUtils.clamp(this.focusedWorkIndex, 0, 4);
@@ -1124,6 +1272,8 @@ export class CyberCityEngine {
       const sway = Math.sin(this.elapsed * 0.22) * 1.4;
       this.targetCamPos.set(st.meta.position.x * 0.55 + sway, 4.9, 6.2);
       this.targetLookAt.set(st.meta.position.x * 0.65, 2.8, -9.8);
+      this.targetFov = 54.0;
+      desiredDof = 0.16;
     } else if (this.navMode === 'about') {
       const aboutSt = this.stations.find((s) => s.meta.kind === 'about');
       if (aboutSt) {
@@ -1135,18 +1285,30 @@ export class CyberCityEngine {
           aboutSt.meta.position.z + nz * 7.8,
         );
         this.targetLookAt.set(aboutSt.meta.position.x, 3.05, aboutSt.meta.position.z);
+        this.targetFov = 50.5;
+        desiredDof = 0.26;
       }
     } else {
-      // Third-person chase/orbit camera behind the avatar
+      // Third-person chase/orbit camera with smooth movement inertia
+      const anchor = this.cinematicCam.updateFollowAnchor(
+        this.playerPos,
+        this.lastMoveDirX,
+        this.lastMoveDirZ,
+        this.playerMoveFactor > 0.15,
+        this.isSprinting,
+        dt,
+      );
       const horiz = Math.cos(this.camPitch) * this.camDist;
       const vert = Math.sin(this.camPitch) * this.camDist + 1.55;
-      const px = this.playerPos.x + Math.sin(this.camYaw) * horiz + this.parallaxX * 0.35;
-      const pz = this.playerPos.z + Math.cos(this.camYaw) * horiz;
-      this.targetCamPos.set(px, this.playerPos.y + vert - this.parallaxY * 0.2, pz);
-      this.targetLookAt.set(this.playerPos.x, this.playerPos.y + 1.75, this.playerPos.z - 2.2);
+      const px = anchor.x + Math.sin(this.camYaw) * horiz + this.parallaxX * 0.35;
+      const pz = anchor.z + Math.cos(this.camYaw) * horiz;
+      this.targetCamPos.set(px, anchor.y + vert - this.parallaxY * 0.2, pz);
+      this.targetLookAt.set(anchor.x, anchor.y + 1.75, anchor.z - 2.2);
+      this.targetFov = this.isSprinting && !this.reducedMotion ? 58.5 : 54.0;
+      desiredDof = 0.08;
     }
 
-    const dampK = this.reducedMotion ? 20 : 5.2;
+    const dampK = this.reducedMotion ? 20 : this.cinematicCam.state.focusStationActive ? 4.2 : 5.2;
     this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.targetCamPos.x, dampK, dt);
     this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.targetCamPos.y, dampK, dt);
     this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.targetCamPos.z, dampK, dt);
@@ -1154,11 +1316,14 @@ export class CyberCityEngine {
     this.curLookAt.x = THREE.MathUtils.damp(this.curLookAt.x, this.targetLookAt.x, dampK + 1.5, dt);
     this.curLookAt.y = THREE.MathUtils.damp(this.curLookAt.y, this.targetLookAt.y, dampK + 1.5, dt);
     this.curLookAt.z = THREE.MathUtils.damp(this.curLookAt.z, this.targetLookAt.z, dampK + 1.5, dt);
-    // Subtle dynamic FOV surge when sprinting
-    const targetFov = this.isSprinting && !this.reducedMotion ? 58.5 : 54.0;
-    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 7, dt);
+
+    if (Math.abs(this.camera.fov - this.targetFov) > 0.05) {
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, this.targetFov, 5.5, dt);
       this.camera.updateProjectionMatrix();
+    }
+
+    if (this.postPass) {
+      this.postPass.uniforms.uDof.value = this.cinematicCam.dampDof(desiredDof, dt, this.reducedMotion);
     }
 
     // Subtle damped impact camera shake on landings & intro reveal
@@ -1174,22 +1339,26 @@ export class CyberCityEngine {
   }
 
   private updateStationsAndProximity(dt: number) {
+    if (this.hoverParticleCooldown > 0) this.hoverParticleCooldown -= dt;
+
     let closest: StationHandle | null = null;
     let closestDist = Infinity;
 
     for (let i = 0; i < this.stations.length; i++) {
       const st = this.stations[i];
-      // Lively idle bob on chibi beacon guardian & rotating orbital telemetry ring
-      st.guardianGroup.position.y = 0.34 + Math.sin(this.elapsed * 2.4 + i * 1.1) * 0.06;
-      st.orbitRing.rotation.z = this.elapsed * (i % 2 === 0 ? 0.55 : -0.48) + i;
-      st.beamMat.uniforms.uTime.value = this.elapsed;
-
       const d = _tmpVecA.subVectors(this.playerPos, st.meta.position).length();
       if (this.phase === 'active' && d < st.meta.interactRadius && d < closestDist) {
         closest = st;
         closestDist = d;
       }
-      st.setHighlighted(false);
+    }
+
+    for (let i = 0; i < this.stations.length; i++) {
+      const st = this.stations[i];
+      const isActive =
+        (closest !== null && closest.meta.id === st.meta.id) ||
+        st.meta.id === this.hoveredStationId;
+      st.updateVisuals(this.elapsed, dt, isActive, i, this.reducedMotion);
     }
 
     if (closest) {
@@ -1197,6 +1366,7 @@ export class CyberCityEngine {
       this.avatar.setExpression('interact');
       if (this.activeNearbyId !== closest.meta.id) {
         this.activeNearbyId = closest.meta.id;
+        this.avatar.triggerReaction('curious');
         this.callbacks.onNearbyStation(closest.meta);
       }
     } else {
@@ -1236,15 +1406,50 @@ export class CyberCityEngine {
     if (!this.reducedMotion) this.elapsed += dt;
 
     this.reflectorMat.uniforms.uTime.value = this.elapsed;
+    this.reflectorMat.uniforms.uPlayerPos.value.copy(this.playerPos);
+    this.reflectorMat.uniforms.uPlayerSpeed.value = this.playerMoveFactor;
+    const stationCount = Math.min(6, this.stations.length);
+    for (let i = 0; i < stationCount; i++) {
+      const st = this.stations[i];
+      const targetActive =
+        this.visitedIds.has(st.meta.id) || st.meta.id === this.activeNearbyId ? 1.0 : 0.0;
+      this.stationActiveLevels[i] = THREE.MathUtils.damp(
+        this.stationActiveLevels[i],
+        targetActive,
+        4.2,
+        dt,
+      );
+      this.reflectorMat.uniforms.uStationActive.value[i] = this.stationActiveLevels[i];
+    }
+
     for (let i = 0; i < this.holoMaterials.length; i++) {
       this.holoMaterials[i].uniforms.uTime.value = this.elapsed;
     }
 
-    if (this.particles && !this.reducedMotion) {
-      this.particles.rotation.y = this.elapsed * 0.018;
-      _tmpVecB.set(0, Math.sin(this.elapsed * 0.35) * 0.25, 0);
-      this.particles.position.copy(_tmpVecB);
+    // Slow holographic vertical floating motion on signage & billboards
+    if (!this.reducedMotion) {
+      for (let i = 0; i < this.floatingBillboards.length; i++) {
+        const fb = this.floatingBillboards[i];
+        fb.mesh.position.y = fb.baseY + Math.sin(this.elapsed * fb.speed + fb.phase) * 0.14;
+      }
+      // Subtle ambient neon lighting intensity breathing
+      for (let i = 0; i < this.ambientNeonLights.length; i++) {
+        const wave = 0.84 + 0.16 * Math.sin(this.elapsed * (0.55 + (i % 3) * 0.18) + i * 1.4);
+        this.ambientNeonLights[i].intensity = this.baseLightIntensities[i] * wave;
+      }
+      // Occasional quiet micro electrical sparks around brackets & stanchions
+      if (this.phase === 'active') {
+        this.ambientSparkTimer -= dt;
+        if (this.ambientSparkTimer <= 0) {
+          this.ambientSparkTimer = 2.2 + Math.random() * 2.6;
+          const pt = AMBIENT_SPARK_POINTS[Math.floor(Math.random() * AMBIENT_SPARK_POINTS.length)];
+          this.fxPool.spawnSparks(pt.x, pt.y, pt.z, pt.color, 5);
+        }
+      }
     }
+
+    this.ambientAtmosphere.update(this.elapsed, this.reducedMotion);
+    this.volumetricAtmosphere.update(this.elapsed, this.reducedMotion);
 
     this.cyberRain.update(dt, this.reducedMotion || this.phase === 'intro');
     this.cyberRain.object.visible = this.phase === 'active';
@@ -1307,6 +1512,8 @@ export class CyberCityEngine {
     dom.removeEventListener('webglcontextlost', this.handleContextLostBound);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestoredBound);
 
+    this.ambientAtmosphere.dispose();
+    this.volumetricAtmosphere.dispose();
     this.cyberRain.dispose();
     this.skyTraffic.dispose();
     this.searchlights.dispose();

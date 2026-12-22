@@ -29,6 +29,7 @@ export interface StationHandle {
   guardianGroup: THREE.Group;
   guardianBodyMat: THREE.MeshStandardMaterial;
   badgeMat: THREE.MeshBasicMaterial;
+  screenMesh: THREE.Mesh;
   screenMat: THREE.ShaderMaterial;
   beamMat: THREE.ShaderMaterial;
   ringMesh: THREE.Mesh;
@@ -36,6 +37,7 @@ export interface StationHandle {
   hitProxy: THREE.Mesh;
   setVisited: (visited: boolean) => void;
   setHighlighted: (highlighted: boolean) => void;
+  updateVisuals: (elapsed: number, dt: number, active: boolean, index: number, reducedMotion: boolean) => void;
   dispose: () => void;
 }
 
@@ -213,12 +215,29 @@ export function createCyberStation(
   texsToDispose.push(screenTex);
 
   const screenGeo = new THREE.PlaneGeometry(screenW, screenH);
-  const screenMat = createHoloBillboardMaterial(screenTex, 0xffffff, 0.96);
+  const screenMat = createHoloBillboardMaterial(screenTex, 0xffffff, 0.94, meta.accentHex);
+  const baseScreenY = 3.65;
   const screenMesh = new THREE.Mesh(screenGeo, screenMat);
-  screenMesh.position.set(0, 3.65, -0.78);
+  screenMesh.position.set(0, baseScreenY, -0.78);
   group.add(screenMesh);
   geosToDispose.push(screenGeo);
   matsToDispose.push(screenMat);
+
+  // Thin illuminated holographic outer bezel attached to the floating screen
+  const borderEdges = new THREE.EdgesGeometry(screenGeo);
+  const borderMat = new THREE.LineBasicMaterial({
+    color: new THREE.Color(meta.accentHex),
+    transparent: true,
+    opacity: 0.45,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const borderFrame = new THREE.LineSegments(borderEdges, borderMat);
+  borderFrame.scale.set(1.018, 1.022, 1.0);
+  borderFrame.position.z = 0.02;
+  screenMesh.add(borderFrame);
+  geosToDispose.push(borderEdges);
+  matsToDispose.push(borderMat);
 
   // Structural rear stanchions holding the holo frame
   const postGeo = new THREE.BoxGeometry(0.14, 4.9, 0.14);
@@ -284,10 +303,62 @@ export function createCyberStation(
     badgeMat.needsUpdate = true;
   };
 
+  let hoverBlend = 0;
+  let scanY = -0.25;
+  let scanPause = 0;
+
   const setHighlighted = (highlighted: boolean) => {
-    screenMat.uniforms.uBoost.value = highlighted ? 1.24 : 1.0;
-    beamMat.uniforms.uIntensity.value = highlighted ? 0.44 : 0.24;
-    ringMat.opacity = highlighted ? 1.0 : 0.72;
+    screenMat.uniforms.uHover.value = highlighted ? Math.max(screenMat.uniforms.uHover.value, 0.65) : screenMat.uniforms.uHover.value;
+    if (highlighted && scanY < -0.15) scanY = 0;
+  };
+
+  const updateVisuals = (
+    elapsed: number,
+    dt: number,
+    active: boolean,
+    index: number,
+    reducedMotion: boolean,
+  ) => {
+    const t = reducedMotion ? 0 : elapsed;
+    hoverBlend = THREE.MathUtils.damp(hoverBlend, active ? 1.0 : 0.0, 6.5, dt);
+
+    // Subtle holographic vertical float + tiny pitch breath
+    screenMesh.position.y = baseScreenY + Math.sin(t * 1.15 + index * 1.3) * 0.085 + hoverBlend * 0.14;
+    screenMesh.scale.setScalar(1.0 + hoverBlend * 0.04);
+
+    // Illuminated glowing border & energy beam response
+    screenMat.uniforms.uTime.value = t;
+    screenMat.uniforms.uHover.value = hoverBlend;
+    screenMat.uniforms.uBoost.value = 1.0 + hoverBlend * 0.28;
+    borderMat.opacity = 0.42 + hoverBlend * 0.56 + (reducedMotion ? 0 : Math.sin(t * 2.4 + index) * 0.08);
+    beamMat.uniforms.uTime.value = t;
+    beamMat.uniforms.uIntensity.value = 0.24 + hoverBlend * 0.24;
+
+    // Smooth floor interaction ring highlight & pulse
+    const ringPulse = reducedMotion ? 1.0 : 1.0 + Math.sin(t * 3.0 + index) * 0.03 * (0.4 + hoverBlend);
+    ringMesh.scale.setScalar((1.0 + hoverBlend * 0.1) * ringPulse);
+    ringMat.opacity = 0.68 + hoverBlend * 0.32;
+
+    // Animated telemetry orbit ring speeds up delicately when hovered/nearby
+    orbitRing.rotation.z = t * (index % 2 === 0 ? 0.55 : -0.48) * (1 + hoverBlend * 0.85) + index;
+    guardianGroup.position.y = 0.34 + Math.sin(t * 2.4 + index * 1.1) * 0.06 + hoverBlend * 0.04;
+
+    // Scanning laser sweep across the hologram when hovered/nearby
+    if (hoverBlend > 0.12 && !reducedMotion) {
+      if (scanPause > 0) {
+        scanPause -= dt;
+      } else {
+        scanY += dt * 0.78;
+        if (scanY > 1.12) {
+          scanY = -0.2;
+          scanPause = 0.45;
+        }
+      }
+      screenMat.uniforms.uScan.value = scanY;
+    } else {
+      scanY = -0.25;
+      screenMat.uniforms.uScan.value = -0.25;
+    }
   };
 
   const dispose = () => {
@@ -302,6 +373,7 @@ export function createCyberStation(
     guardianGroup,
     guardianBodyMat,
     badgeMat,
+    screenMesh,
     screenMat,
     beamMat,
     ringMesh,
@@ -309,6 +381,7 @@ export function createCyberStation(
     hitProxy,
     setVisited,
     setHighlighted,
+    updateVisuals,
     dispose,
   };
 }
