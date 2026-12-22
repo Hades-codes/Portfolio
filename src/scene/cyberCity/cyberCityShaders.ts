@@ -1,0 +1,221 @@
+import * as THREE from 'three';
+
+/**
+ * Custom wet obsidian mirror shader for Three.js Reflector.
+ * Adds subtle horizontal wave/glitch ripple distortion, puddle gloss variation,
+ * faint cyan/magenta plaza lines, and radial horizon fog fade into #07060d.
+ */
+export const CyberReflectorShader = {
+  name: 'CyberReflectorShader',
+  uniforms: {
+    color: { value: new THREE.Color(0x28243a) },
+    tDiffuse: { value: null },
+    textureMatrix: { value: new THREE.Matrix4() },
+    uTime: { value: 0 },
+    uFogColor: { value: new THREE.Color(0x07060d) },
+    uReducedMotion: { value: 0 },
+    uIntroDim: { value: 0 },
+  },
+  vertexShader: /* glsl */ `
+    uniform mat4 textureMatrix;
+    varying vec4 vUvProj;
+    varying vec3 vWorldPos;
+
+    void main() {
+      vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+      vWorldPos = worldPosition.xyz;
+      vUvProj = textureMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * viewMatrix * worldPosition;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform vec3 color;
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform vec3 uFogColor;
+    uniform float uReducedMotion;
+    uniform float uIntroDim;
+
+    varying vec4 vUvProj;
+    varying vec3 vWorldPos;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+
+    void main() {
+      float t = uReducedMotion > 0.5 ? 0.0 : uTime;
+      vec2 xz = vWorldPos.xz;
+      float dist = length(xz);
+
+      // Wet ripple & glitch horizontal distortion inspired by retro-cyber mirrors
+      float puddle = noise(xz * 0.14);
+      float rippleMask = smoothstep(0.32, 0.78, puddle);
+      float waveX = sin(xz.y * 2.8 + t * 1.4 + sin(xz.x * 0.6)) * 0.0042;
+      float waveBand = sin(xz.y * 14.0 - t * 2.2) * 0.0014 * rippleMask;
+      float glitchLine = step(0.985, sin(xz.y * 1.3 + t * 0.9)) * sin(t * 21.0 + xz.y * 7.0) * 0.006;
+
+      vec4 projUv = vUvProj;
+      projUv.x += (waveX + waveBand + glitchLine) * projUv.w;
+
+      // Slight vertical chromatic shimmer for neon billboards reflected in rain
+      float ca = 0.0018 * projUv.w * (0.35 + 0.65 * rippleMask);
+      float r = texture2DProj(tDiffuse, projUv + vec4(ca, 0.0, 0.0, 0.0)).r;
+      float g = texture2DProj(tDiffuse, projUv).g;
+      float b = texture2DProj(tDiffuse, projUv - vec4(ca, 0.0, 0.0, 0.0)).b;
+      vec3 refl = vec3(r, g, b);
+
+      // Dark obsidian wet floor tint with subtle specular puddle contrast
+      float reflStrength = mix(0.62, 0.92, rippleMask);
+      reflStrength *= mix(1.0, 0.72, uIntroDim);
+
+      vec3 wetBase = vec3(0.018, 0.015, 0.032) + color * 0.028 * puddle;
+      vec3 col = mix(wetBase, refl * 0.92, reflStrength);
+
+      // Subtle architectural plaza hairline grid embedded in the floor (driver-safe, no fwidth required)
+      vec2 gf = abs(fract(xz * 0.25 - 0.5) - 0.5);
+      float gWidth = mix(0.014, 0.036, clamp(dist / 36.0, 0.0, 1.0));
+      float line = 1.0 - smoothstep(0.0, gWidth, min(gf.x, gf.y));
+      float gridFade = exp(-dist * 0.042) * mix(1.0, 0.22, uIntroDim);
+      vec3 gridTint = mix(vec3(0.18, 0.06, 0.26), vec3(0.05, 0.34, 0.45), smoothstep(-18.0, 18.0, xz.x));
+      col += gridTint * line * 0.38 * gridFade;
+
+      // Fine horizontal scanline sheen across floor
+      float scan = 0.96 + 0.04 * sin(xz.y * 18.0 + t * 1.2);
+      col *= scan;
+
+      // Soft radial horizon fade matching FogExp2
+      float fogFactor = 1.0 - exp(-pow(dist * 0.021, 2.0));
+      col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+      gl_FragColor = vec4(col, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }
+  `,
+};
+
+/**
+ * Animated holographic billboard shader with subtle scanline flicker,
+ * edge Fresnel sheen, and slight RGB shimmer on bright edges.
+ */
+export function createHoloBillboardMaterial(
+  texture: THREE.Texture,
+  tint: THREE.ColorRepresentation = 0xffffff,
+  opacity = 0.96,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uMap: { value: texture },
+      uTime: { value: 0 },
+      uTint: { value: new THREE.Color(tint) },
+      uOpacity: { value: opacity },
+      uFlickerOffset: { value: Math.random() * 20 },
+      uBoost: { value: 1.0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D uMap;
+      uniform float uTime;
+      uniform vec3 uTint;
+      uniform float uOpacity;
+      uniform float uFlickerOffset;
+      uniform float uBoost;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 uv = vUv;
+        float t = uTime + uFlickerOffset;
+
+        // Subtle animated horizontal scan sweep
+        float sweep = smoothstep(0.08, 0.0, abs(fract(uv.y - t * 0.09) - 0.5));
+        float lines = 0.92 + 0.08 * sin(uv.y * 220.0 + t * 2.5);
+
+        // Very gentle periodic micro-jitter
+        float glitchGate = step(0.992, sin(t * 2.3));
+        uv.x += glitchGate * sin(uv.y * 40.0 + t * 35.0) * 0.008;
+
+        vec4 tex = texture2D(uMap, uv);
+        float flicker = 0.95 + 0.05 * sin(t * 17.0) * sin(t * 3.1);
+
+        // Bright thin frame sheen
+        float edge = max(
+          smoothstep(0.03, 0.0, min(uv.x, 1.0 - uv.x)),
+          smoothstep(0.04, 0.0, min(uv.y, 1.0 - uv.y))
+        );
+
+        vec3 col = tex.rgb * uTint * lines * flicker * (1.0 + sweep * 0.24) * uBoost;
+        col += uTint * edge * 0.35;
+
+        float alpha = tex.a * uOpacity;
+        if (alpha < 0.02) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+/**
+ * Translucent rising energy beam for interactive exhibition stations.
+ */
+export function createLightBeamMaterial(colorHex: string): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uTime: { value: 0 },
+      uIntensity: { value: 0.28 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying vec3 vViewPos;
+      void main() {
+        vUv = uv;
+        vNormal = normalize(normalMatrix * normal);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mv.xyz;
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uTime;
+      uniform float uIntensity;
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying vec3 vViewPos;
+
+      void main() {
+        float verticalFade = pow(1.0 - vUv.y, 1.8) * smoothstep(0.0, 0.08, vUv.y);
+        float rim = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewPos))), 1.4);
+        float pulse = 0.8 + 0.2 * sin(vUv.y * 12.0 - uTime * 2.4);
+        float alpha = verticalFade * (0.35 + 0.65 * rim) * pulse * uIntensity;
+        gl_FragColor = vec4(uColor * 1.4, alpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}

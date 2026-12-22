@@ -1,0 +1,131 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Chakra Petch", ui-sans-serif, system-ui, sans-serif;
+  --font-cyber: "Orbitron", "Chakra Petch", ui-sans-serif, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-void: #07060D;
+  --color-neon-red: #FF0033;
+  --color-neon-red-soft: #FF2952;
+  --color-neon-cyan: #22D3EE;
+  --color-neon-purple: #A855F7;
+  --color-neon-magenta: #EC4899;
+  --color-ink: #F2F3F7;
+  --color-ink-muted: #A3AEC4;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #07060D;
+    color: #F2F3F7;
+    font-family: var(--font-sans);
+    color-scheme: dark;
+    touch-action: manipulation;
+  }
+
+  button,
+  a {
+    cursor: pointer;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-cyber {
+  font-family: var(--font-cyber);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle retro CRT horizontal scanline overlay */
+.crt-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0) 0px,
+    rgba(255, 255, 255, 0) 2px,
+    rgba(0, 0, 0, 0.24) 3px,
+    rgba(0, 0, 0, 0.24) 4px
+  );
+  opacity: 0.42;
+}
+
+/* Crisp red HUD glow inspired by retro-futuristic arcade UIs */
+.hud-red-glow {
+  text-shadow:
+    0 0 10px rgba(255, 0, 51, 0.55),
+    0 0 24px rgba(255, 0, 51, 0.25);
+}
+
+.hud-red-box-glow {
+  box-shadow:
+    0 0 14px rgba(255, 0, 51, 0.42),
+    inset 0 0 10px rgba(255, 0, 51, 0.16);
+}
+
+.hud-cyan-box-glow {
+  box-shadow:
+    0 0 16px rgba(34, 211, 238, 0.35),
+    inset 0 0 12px rgba(34, 211, 238, 0.1);
+}
+
+/* Custom thin scrollbars inside holographic modals */
+.cyber-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 0, 51, 0.55) rgba(10, 9, 18, 0.6);
+}
+.cyber-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.cyber-scroll::-webkit-scrollbar-track {
+  background: rgba(10, 9, 18, 0.6);
+}
+.cyber-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 0, 51, 0.55);
+}
+.cyber-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 0, 51, 0.85);
+}
+
+/* Focus rings */
+:focus-visible {
+  outline: 2px solid #22D3EE;
+  outline-offset: 2px;
+}
+
+/* Intro scan sweep */
+@keyframes cyber-bar-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.cyber-sweep {
+  animation: cyber-bar-sweep 1.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crt-scanlines {
+    opacity: 0.18;
+  }
+  .cyber-sweep {
+    animation: none;
+  }
+}
