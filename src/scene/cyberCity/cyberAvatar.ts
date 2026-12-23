@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export type AvatarReactionKind = 'click' | 'discover' | 'celebrate' | 'curious';
+export type AvatarReactionKind = 'click' | 'discover' | 'celebrate' | 'curious' | 'revisit';
 
 export interface AvatarUpdateParams {
   elapsed: number;
@@ -8,6 +8,7 @@ export interface AvatarUpdateParams {
   speed: number;
   moveForward: number; // -1 (backward) to +1 (forward) relative to avatar facing
   moveLateral: number; // -1 (left) to +1 (right)
+  turnRate?: number; // angular yaw velocity (rad/s) for turn banking & head lead
   isSprinting: boolean;
   airborne: boolean;
   velY: number;
@@ -20,12 +21,15 @@ export interface AvatarUpdateParams {
 export interface CyberAvatarHandle {
   group: THREE.Group;
   bodyGroup: THREE.Group;
+  headPivot: THREE.Group;
   facePlane: THREE.Mesh;
   leftEye: THREE.Mesh;
   rightEye: THREE.Mesh;
   mouthMesh: THREE.Mesh;
   haloRing: THREE.Mesh;
   setExpression: (mode: 'intro' | 'explore' | 'interact') => void;
+  setIntroWake: (wake: number) => void;
+  triggerLanding: (impact: number) => void;
   triggerReaction: (kind: AvatarReactionKind) => void;
   update: (params: AvatarUpdateParams) => void;
   dispose: () => void;
@@ -49,6 +53,23 @@ function createMouthTexture(): THREE.CanvasTexture {
   ctx.lineTo(100, 22);
   ctx.stroke();
 
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createEyeGlowTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+  grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.92)');
+  grad.addColorStop(0.28, 'rgba(255, 255, 255, 0.55)');
+  grad.addColorStop(0.62, 'rgba(255, 255, 255, 0.16)');
+  grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -108,20 +129,26 @@ export function createCyberAvatar(): CyberAvatarHandle {
   armR.rotation.z = -0.42;
   bodyGroup.add(armR);
 
-  // Peaked hood ears (pivoted slightly deeper into the crown for natural twitching)
+  // Dedicated head pivot inside bodyGroup (preserves exact rest world coordinates!)
+  const HEAD_PIVOT_Y = 1.18;
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, HEAD_PIVOT_Y, 0);
+  bodyGroup.add(headPivot);
+
+  // Peaked hood ears (pivoted on headPivot for expressive tilt & ear twitching)
   const earGeo = new THREE.ConeGeometry(0.24, 0.48, 12);
   earGeo.scale(0.95, 1.0, 0.72);
   const earL = new THREE.Mesh(earGeo, cloakMat);
-  earL.position.set(-0.30, 1.68, 0.0);
+  earL.position.set(-0.30, 1.68 - HEAD_PIVOT_Y, 0.0);
   earL.rotation.z = 0.24;
   earL.rotation.x = 0.08;
-  bodyGroup.add(earL);
+  headPivot.add(earL);
 
   const earR = new THREE.Mesh(earGeo, cloakMat);
-  earR.position.set(0.30, 1.68, 0.0);
+  earR.position.set(0.30, 1.68 - HEAD_PIVOT_Y, 0.0);
   earR.rotation.z = -0.24;
   earR.rotation.x = 0.08;
-  bodyGroup.add(earR);
+  headPivot.add(earR);
 
   // Subtle metallic lower trim rim
   const trimGeo = new THREE.TorusGeometry(0.68, 0.028, 8, 32);
@@ -157,7 +184,7 @@ export function createCyberAvatar(): CyberAvatarHandle {
   coreStripBot.position.set(0, 0.82, -0.60);
   bodyGroup.add(coreStripBot);
 
-  // Floating subtle neon ring halo behind avatar crown
+  // Floating subtle neon ring halo behind avatar crown (follows headPivot with subtle lag)
   const haloGeo = new THREE.TorusGeometry(0.44, 0.02, 8, 36);
   const haloMat = new THREE.MeshBasicMaterial({
     color: 0xff0033,
@@ -165,54 +192,64 @@ export function createCyberAvatar(): CyberAvatarHandle {
     opacity: 0.72,
   });
   const haloRing = new THREE.Mesh(haloGeo, haloMat);
-  haloRing.position.set(0, 2.02, -0.14);
+  haloRing.position.set(0, 2.02 - HEAD_PIVOT_Y, -0.14);
   haloRing.rotation.x = Math.PI / 2 - 0.28;
-  bodyGroup.add(haloRing);
+  headPivot.add(haloRing);
 
-  // Face assembly on front (+Z)
+  // Face assembly on front (+Z) mounted to headPivot for realistic gaze rotation
   const facePlane = new THREE.Mesh(
     new THREE.PlaneGeometry(0.76, 0.42),
     new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0 }),
   );
-  facePlane.position.set(0, 1.18, 0.51);
-  bodyGroup.add(facePlane);
+  facePlane.position.set(0, 0, 0.51);
+  headPivot.add(facePlane);
 
-  const eyeBaseY = 1.24;
+  const eyeBaseY = 1.24 - HEAD_PIVOT_Y;
   const eyeBaseX = 0.18;
 
-  const eyeMat = new THREE.MeshBasicMaterial({ color: 0xffeef4 });
-  const eyeGeo = new THREE.CircleGeometry(0.088, 16);
+  const eyeMat = new THREE.MeshBasicMaterial({
+    color: 0xffeef4,
+    transparent: true,
+    opacity: 1,
+  });
+  const eyeGeo = new THREE.CircleGeometry(0.088, 20);
   const leftEye = new THREE.Mesh(eyeGeo, eyeMat);
   leftEye.position.set(-eyeBaseX, eyeBaseY, 0.525);
-  bodyGroup.add(leftEye);
+  headPivot.add(leftEye);
 
   const rightEye = new THREE.Mesh(eyeGeo, eyeMat);
   rightEye.position.set(eyeBaseX, eyeBaseY, 0.525);
-  bodyGroup.add(rightEye);
+  headPivot.add(rightEye);
 
-  // Soft neon eye glow halos
+  // Soft radial neon eye glow halos (clean in tight close-ups & selective bloom)
+  const eyeGlowTex = createEyeGlowTexture();
   const glowMat = new THREE.MeshBasicMaterial({
     color: 0xff1e56,
+    map: eyeGlowTex,
     transparent: true,
-    opacity: 0.35,
+    opacity: 0.52,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
   });
-  const eyeGlowGeo = new THREE.CircleGeometry(0.15, 16);
+  const eyeGlowGeo = new THREE.PlaneGeometry(0.42, 0.42);
   const leftGlow = new THREE.Mesh(eyeGlowGeo, glowMat);
   leftGlow.position.set(-eyeBaseX, eyeBaseY, 0.518);
-  bodyGroup.add(leftGlow);
+  headPivot.add(leftGlow);
 
   const rightGlow = new THREE.Mesh(eyeGlowGeo, glowMat);
   rightGlow.position.set(eyeBaseX, eyeBaseY, 0.518);
-  bodyGroup.add(rightGlow);
+  headPivot.add(rightGlow);
 
+  const mouthBaseY = 1.07 - HEAD_PIVOT_Y;
   const mouthTex = createMouthTexture();
   const mouthMat = new THREE.MeshBasicMaterial({
     map: mouthTex,
     transparent: true,
+    opacity: 1,
   });
   const mouthMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.14), mouthMat);
-  mouthMesh.position.set(0, 1.07, 0.525);
-  bodyGroup.add(mouthMesh);
+  mouthMesh.position.set(0, mouthBaseY, 0.525);
+  headPivot.add(mouthMesh);
 
   // Animation state
   let currentMode: 'intro' | 'explore' | 'interact' = 'intro';
@@ -224,18 +261,60 @@ export function createCyberAvatar(): CyberAvatarHandle {
   let earTwitchPhase = 0;
 
   let curMoveBlend = 0;
+  let curSprintBlend = 0;
   let curEyeOffsetX = 0;
   let curEyeOffsetY = 0;
   let curEyeScaleY = 1;
-  let curHeadYawOffset = 0;
+  let curHeadYaw = 0;
+  let curHeadPitch = 0;
+  let curHeadRoll = 0;
+  let curBodyYawOffset = 0;
+  let curTurnBank = 0;
   let curHaloSpeed = 0.8;
   let curHaloScale = 1.0;
+  let curHaloLagY = 0;
+  let gaitPhase = 0;
+  let introWake = 1.0;
+  const eyeDimColor = new THREE.Color(0x1f0a16);
+  const eyeIntroLitColor = new THREE.Color(0xffeef4);
+  const eyeInteractColor = new THREE.Color(0x67e8f9);
+  const glowCrimsonColor = new THREE.Color(0xff1e56);
+  const glowCyanColor = new THREE.Color(0x22d3ee);
+
+  // Second-order damped spring for juicy landing squash-and-stretch with overshoot recovery
+  let squashOffset = 0;
+  let squashVel = 0;
 
   // One-shot reaction impulses (smoothly decayed)
   let reactionKind: AvatarReactionKind | null = null;
   let reactionTimer = 0;
   let reactionDuration = 0;
+  let curReactEnv = 0;
   let hopOffset = 0;
+
+  const applyWakeVisuals = () => {
+    const w = THREE.MathUtils.clamp(introWake, 0, 1);
+    const eased = w * w * (3 - 2 * w);
+    if (currentMode === 'interact') {
+      eyeMat.color.copy(eyeInteractColor);
+      glowMat.color.copy(glowCyanColor);
+      glowMat.opacity = 0.62;
+      haloMat.opacity = 0.82;
+      mouthMat.opacity = 1;
+      return;
+    }
+    eyeMat.color.lerpColors(eyeDimColor, eyeIntroLitColor, eased);
+    eyeMat.opacity = THREE.MathUtils.lerp(0.18, 1.0, eased);
+    glowMat.color.lerpColors(glowCrimsonColor, glowCyanColor, Math.max(0, (eased - 0.85) * 0.0));
+    glowMat.opacity = THREE.MathUtils.lerp(0.05, 0.62, eased);
+    haloMat.opacity = THREE.MathUtils.lerp(0.04, 0.76, eased);
+    mouthMat.opacity = THREE.MathUtils.lerp(0.08, 1.0, Math.max(0, (w - 0.25) / 0.75));
+  };
+
+  const setIntroWake = (wake: number) => {
+    introWake = THREE.MathUtils.clamp(wake, 0, 1);
+    applyWakeVisuals();
+  };
 
   const setExpression = (mode: 'intro' | 'explore' | 'interact') => {
     currentMode = mode;
@@ -244,33 +323,50 @@ export function createCyberAvatar(): CyberAvatarHandle {
       glowMat.color.setHex(0x22d3ee);
       haloMat.color.setHex(0x22d3ee);
       coreStripMat.color.setHex(0x22d3ee);
+      eyeMat.opacity = 1;
+      glowMat.opacity = 0.62;
+      haloMat.opacity = 0.82;
+      mouthMat.opacity = 1;
     } else {
-      eyeMat.color.setHex(0xffeef4);
-      glowMat.color.setHex(0xff1e56);
       haloMat.color.setHex(0xff0033);
       coreStripMat.color.setHex(0xff0033);
+      if (mode === 'explore') introWake = 1.0;
+      applyWakeVisuals();
     }
+  };
+
+  const triggerLanding = (impact: number) => {
+    const strength = THREE.MathUtils.clamp(impact, 0.35, 1.0);
+    squashOffset = Math.min(squashOffset, -0.14 * strength);
+    squashVel = Math.min(squashVel, -4.4 * strength);
+    earTwitchPhase = Math.max(earTwitchPhase, 0.55 * strength);
   };
 
   const triggerReaction = (kind: AvatarReactionKind) => {
     reactionKind = kind;
     if (kind === 'click') {
-      reactionDuration = 0.42;
-      reactionTimer = 0.42;
+      reactionDuration = 0.44;
+      reactionTimer = 0.44;
       earTwitchPhase = 1.0;
     } else if (kind === 'curious') {
-      reactionDuration = 0.7;
-      reactionTimer = 0.7;
-      earTwitchPhase = 0.7;
+      reactionDuration = 0.85;
+      reactionTimer = 0.85;
+      earTwitchPhase = 0.85;
+    } else if (kind === 'revisit') {
+      reactionDuration = 0.65;
+      reactionTimer = 0.65;
+      earTwitchPhase = 0.5;
     } else if (kind === 'discover') {
-      reactionDuration = 1.05;
-      reactionTimer = 1.05;
+      reactionDuration = 1.15;
+      reactionTimer = 1.15;
       earTwitchPhase = 1.0;
+      squashVel += 1.6;
     } else {
-      // celebrate
-      reactionDuration = 1.35;
-      reactionTimer = 1.35;
+      // celebrate (all stations discovered)
+      reactionDuration = 1.55;
+      reactionTimer = 1.55;
       earTwitchPhase = 1.0;
+      squashVel += 2.2;
     }
   };
 
@@ -281,6 +377,7 @@ export function createCyberAvatar(): CyberAvatarHandle {
       speed,
       moveForward,
       moveLateral,
+      turnRate = 0,
       isSprinting,
       airborne,
       velY,
@@ -292,127 +389,226 @@ export function createCyberAvatar(): CyberAvatarHandle {
 
     const animTime = reducedMotion ? 0 : elapsed;
 
-    // Smooth locomotion blend weight (0 = idle, 1 = full stride)
-    const rawMove = Math.min(1, speed / 5.5) * (isSprinting ? 1.15 : 1.0);
-    curMoveBlend = THREE.MathUtils.damp(curMoveBlend, Math.min(1, rawMove), 8.5, dt);
+    // Smooth locomotion blend weights (idle <-> walk <-> sprint)
+    const rawMove = Math.min(1, speed / 5.2);
+    curMoveBlend = THREE.MathUtils.damp(curMoveBlend, rawMove, 8.2, dt);
+    const rawSprint = isSprinting && speed > 1.0 ? Math.min(1, (speed - 5.2) / 5.5) : 0;
+    curSprintBlend = THREE.MathUtils.damp(curSprintBlend, rawSprint, 6.5, dt);
     const idleWeight = 1 - curMoveBlend;
 
-    // Reaction envelope (0..1 bell curve)
-    let reactEnv = 0;
+    // Phase-continuous gait accumulator (prevents stride snaps when accelerating or sprinting!)
+    if (!reducedMotion && curMoveBlend > 0.01) {
+      const freq = THREE.MathUtils.lerp(11.4, 15.8, curSprintBlend);
+      gaitPhase += dt * freq * 0.5 * (0.4 + 0.6 * curMoveBlend);
+    }
+
+    // Smooth reaction envelope (blends cleanly without abrupt cuts)
+    let targetReactEnv = 0;
     let reactProgress = 0;
     if (reactionTimer > 0 && reactionDuration > 0 && !reducedMotion) {
       reactionTimer = Math.max(0, reactionTimer - dt);
       reactProgress = 1 - reactionTimer / reactionDuration;
-      reactEnv = Math.sin(reactProgress * Math.PI);
-    } else {
+      targetReactEnv = Math.sin(reactProgress * Math.PI);
+    } else if (curReactEnv < 0.015) {
       reactionKind = null;
     }
+    curReactEnv = THREE.MathUtils.damp(curReactEnv, targetReactEnv, 14, dt);
+    const reactEnv = curReactEnv;
 
-    // --- 1. Idle breathing, subtle bounce, movement waddle & directional leans ---
-    const breathWave = Math.sin(animTime * 2.15);
-    const idleBounce = Math.max(0, Math.sin(animTime * 2.5)) * 0.028 * idleWeight;
-    const strideFreq = isSprinting ? 15.0 : 11.8;
-    const walkBounce = Math.abs(Math.sin(animTime * strideFreq * 0.5)) * 0.095 * curMoveBlend;
+    // --- 1. Realistic asymmetric idle breathing (quicker inhale, lingering crest, soft exhale) ---
+    const bCycle = (animTime * 0.36) % 1;
+    const breathWave = reducedMotion
+      ? 0
+      : bCycle < 0.42
+        ? Math.sin((bCycle / 0.42) * Math.PI * 0.5) * 2 - 1 // inhale rise (-1 -> +1)
+        : Math.cos(((bCycle - 0.42) / 0.58) * Math.PI * 0.5) * 2 - 1; // relaxed exhale (+1 -> -1)
+    const chestLift = (breathWave * 0.5 + 0.5) * idleWeight;
 
-    // Reaction hop impulse
-    if (reactionKind === 'discover' || reactionKind === 'celebrate') {
+    const idleBounce = chestLift * 0.026;
+    const walkBounce = Math.abs(Math.sin(gaitPhase)) * THREE.MathUtils.lerp(0.085, 0.135, curSprintBlend) * curMoveBlend;
+
+    // Contextual reaction hop impulse
+    if (reactionKind === 'celebrate') {
+      hopOffset = Math.abs(Math.sin(reactProgress * Math.PI * 2.5)) * 0.36 * reactEnv;
+    } else if (reactionKind === 'discover') {
       hopOffset = Math.abs(Math.sin(reactProgress * Math.PI * 2.0)) * 0.28 * reactEnv;
     } else if (reactionKind === 'click') {
-      hopOffset = Math.sin(reactProgress * Math.PI) * 0.14;
+      hopOffset = Math.sin(reactProgress * Math.PI) * 0.14 * reactEnv;
+    } else if (reactionKind === 'revisit') {
+      hopOffset = Math.sin(reactProgress * Math.PI) * 0.06 * reactEnv;
     } else {
       hopOffset = THREE.MathUtils.damp(hopOffset, 0, 12, dt);
     }
 
     const totalBounce = airborne ? 0 : idleBounce + walkBounce + hopOffset;
 
-    // Directional lean: forward lean when advancing, subtle back-tilt when reversing, bank on strafe
-    const idleSwayZ = Math.sin(animTime * 1.1) * 0.028 * idleWeight;
-    const walkWaddleZ = Math.sin(animTime * strideFreq * 0.5) * 0.075 * curMoveBlend;
-    const strafeBankZ = -moveLateral * 0.12 * curMoveBlend;
-    const curiousTiltZ = reactionKind === 'curious' ? 0.11 * reactEnv : 0;
-    const targetTiltZ = airborne ? -moveLateral * 0.08 : idleSwayZ + walkWaddleZ + strafeBankZ + curiousTiltZ;
+    // Directional lean + smoothed turn banking
+    const idleSwayZ = Math.sin(animTime * 1.05) * 0.024 * idleWeight;
+    const walkWaddleZ = Math.sin(gaitPhase) * THREE.MathUtils.lerp(0.068, 0.095, curSprintBlend) * curMoveBlend;
+    const strafeBankZ = -moveLateral * 0.11 * curMoveBlend;
+    const targetTurnBank = THREE.MathUtils.clamp(-turnRate * 0.045, -0.16, 0.16) * (0.25 + 0.75 * curMoveBlend);
+    curTurnBank = THREE.MathUtils.damp(curTurnBank, targetTurnBank, 7.5, dt);
+    const targetTiltZ = airborne
+      ? -moveLateral * 0.09 + curTurnBank * 0.5
+      : idleSwayZ + walkWaddleZ + strafeBankZ + curTurnBank;
 
-    const idleNodX = Math.sin(animTime * 1.4 + 0.6) * 0.025 * idleWeight;
+    const idleNodX = (breathWave * 0.014 + Math.sin(animTime * 1.25 + 0.6) * 0.012) * idleWeight;
     const forwardSign = Math.abs(moveForward) > 0.05 ? Math.sign(moveForward) : 1;
-    const moveLeanX = curMoveBlend * (isSprinting ? 0.21 : 0.14) * forwardSign;
-    const airbornePitchX = airborne ? THREE.MathUtils.clamp(-velY * 0.018, -0.14, 0.18) : 0;
+    const moveLeanX = curMoveBlend * THREE.MathUtils.lerp(0.13, 0.24, curSprintBlend) * forwardSign;
+    const airbornePitchX = airborne ? THREE.MathUtils.clamp(-velY * 0.02, -0.18, 0.2) : 0;
     const targetLeanX = airborne ? airbornePitchX : idleNodX + moveLeanX;
 
-    // Subtle idle curiosity yaw rotation + celebratory happy wiggle
-    const idleYaw =
-      currentMode === 'interact'
-        ? 0
-        : Math.sin(animTime * 0.65) * 0.08 * idleWeight;
-    const celebSpin =
-      reactionKind === 'discover' || reactionKind === 'celebrate'
-        ? Math.sin(reactProgress * Math.PI * 2) * 0.26 * reactEnv
-        : 0;
-    curHeadYawOffset = THREE.MathUtils.damp(curHeadYawOffset, idleYaw + celebSpin, 7, dt);
+    // Torso curiosity sway + celebration happy spin (360° flourish on full completion!)
+    const idleBodyYaw =
+      currentMode === 'interact' ? 0 : Math.sin(animTime * 0.52) * 0.06 * idleWeight;
+    let reactBodyYaw = 0;
+    if (reactionKind === 'celebrate') {
+      reactBodyYaw = reactProgress * Math.PI * 2;
+    } else if (reactionKind === 'discover') {
+      reactBodyYaw = Math.sin(reactProgress * Math.PI * 2) * 0.28 * reactEnv;
+    }
+    curBodyYawOffset = THREE.MathUtils.damp(
+      curBodyYawOffset,
+      idleBodyYaw + reactBodyYaw,
+      reactionKind === 'celebrate' ? 10 : 7,
+      dt,
+    );
 
     bodyGroup.position.y = THREE.MathUtils.damp(bodyGroup.position.y, totalBounce, 16, dt);
     bodyGroup.rotation.x = THREE.MathUtils.damp(bodyGroup.rotation.x, targetLeanX, 10, dt);
     bodyGroup.rotation.z = THREE.MathUtils.damp(bodyGroup.rotation.z, targetTiltZ, 10, dt);
-    bodyGroup.rotation.y = curHeadYawOffset;
+    bodyGroup.rotation.y = curBodyYawOffset;
 
-    // --- 2. Squash & stretch (breathing + jump velocity + landing + discovery perk) ---
-    let targetScaleY = 1.0 + breathWave * 0.018 * idleWeight;
-    let targetScaleXZ = 1.0 - breathWave * 0.01 * idleWeight;
+    // --- 2. Second-order spring squash & stretch (breathing + takeoff + landing overshoot + perk) ---
+    let springTargetY = 0;
     if (airborne) {
-      const stretch = velY > 0 ? 0.13 : 0.06;
-      targetScaleY = 1.0 + stretch;
-      targetScaleXZ = 1.0 - stretch * 0.68;
-    } else if (landingSquash > 0.01) {
-      targetScaleY = 1.0 - landingSquash * 0.22;
-      targetScaleXZ = 1.0 + landingSquash * 0.14;
+      springTargetY = velY > 1.2 ? 0.14 : velY < -1.2 ? 0.09 : -0.02;
+    } else if (landingSquash > 0.02 && Math.abs(squashOffset) < 0.02) {
+      // Fallback compatibility if external code sets landingSquash without calling triggerLanding
+      springTargetY = -landingSquash * 0.2;
     } else if (reactEnv > 0.01) {
-      targetScaleY += reactEnv * (reactionKind === 'click' ? 0.09 : 0.11);
-      targetScaleXZ -= reactEnv * 0.045;
+      springTargetY =
+        reactEnv *
+        (reactionKind === 'celebrate'
+          ? 0.13
+          : reactionKind === 'discover'
+            ? 0.11
+            : reactionKind === 'click'
+              ? 0.09
+              : 0.03);
     }
-    bodyGroup.scale.x = THREE.MathUtils.damp(bodyGroup.scale.x, targetScaleXZ, 14, dt);
-    bodyGroup.scale.y = THREE.MathUtils.damp(bodyGroup.scale.y, targetScaleY, 14, dt);
-    bodyGroup.scale.z = THREE.MathUtils.damp(bodyGroup.scale.z, targetScaleXZ, 14, dt);
 
-    // --- 3. Stub arms swing & joyful raise on discovery/celebration ---
-    const armSwing = Math.sin(animTime * strideFreq * 0.5) * 0.46 * curMoveBlend;
-    const armIdle = Math.sin(animTime * 2.15 + 0.4) * 0.05 * idleWeight;
+    const stiffness = 190;
+    const damping = 14.5;
+    const accel = (springTargetY - squashOffset) * stiffness - squashVel * damping;
+    squashVel += accel * dt;
+    squashOffset = THREE.MathUtils.clamp(squashOffset + squashVel * dt, -0.32, 0.22);
+
+    const scaleY = 1.0 + breathWave * 0.02 * idleWeight + squashOffset;
+    const scaleXZ = 1.0 - breathWave * 0.011 * idleWeight - squashOffset * 0.62;
+    bodyGroup.scale.set(
+      THREE.MathUtils.clamp(scaleXZ, 0.78, 1.24),
+      THREE.MathUtils.clamp(scaleY, 0.68, 1.24),
+      THREE.MathUtils.clamp(scaleXZ, 0.78, 1.24),
+    );
+
+    // --- 3. Stub arms: breathing lift, counter-swing stride & joyful reaction raise ---
+    const armSwing = Math.sin(gaitPhase) * THREE.MathUtils.lerp(0.42, 0.62, curSprintBlend) * curMoveBlend;
+    const armIdleX = breathWave * 0.035 * idleWeight;
+    const armBreathOut = chestLift * 0.045;
     const armRaise =
-      reactionKind === 'discover' || reactionKind === 'celebrate'
-        ? 0.55 * reactEnv
-        : airborne
-          ? 0.32
-          : 0;
-    armL.rotation.x = THREE.MathUtils.damp(armL.rotation.x, armSwing + armIdle, 12, dt);
-    armR.rotation.x = THREE.MathUtils.damp(armR.rotation.x, -armSwing + armIdle, 12, dt);
-    armL.rotation.z = THREE.MathUtils.damp(armL.rotation.z, 0.42 + armRaise, 10, dt);
-    armR.rotation.z = THREE.MathUtils.damp(armR.rotation.z, -0.42 - armRaise, 10, dt);
+      reactionKind === 'celebrate'
+        ? 0.78 * reactEnv
+        : reactionKind === 'discover'
+          ? 0.58 * reactEnv
+          : reactionKind === 'curious'
+            ? 0.14 * reactEnv
+            : airborne
+              ? velY > 0
+                ? 0.44
+                : 0.24
+              : 0;
+    armL.rotation.x = THREE.MathUtils.damp(armL.rotation.x, armSwing + armIdleX, 12, dt);
+    armR.rotation.x = THREE.MathUtils.damp(armR.rotation.x, -armSwing + armIdleX, 12, dt);
+    armL.rotation.z = THREE.MathUtils.damp(armL.rotation.z, 0.42 + armBreathOut + armRaise, 10, dt);
+    armR.rotation.z = THREE.MathUtils.damp(armR.rotation.z, -0.42 - armBreathOut - armRaise, 10, dt);
 
-    // --- 4. Natural peaked-ear movements & occasional twitch ---
+    // --- 4. Independent non-clipping headPivot rotation (follows eyes softly + contextual gestures) ---
+    const clampedLookX = reducedMotion ? 0 : THREE.MathUtils.clamp(lookX, -1, 1);
+    const clampedLookY = reducedMotion ? 0 : THREE.MathUtils.clamp(lookY, -1, 1);
+
+    const idleHeadYaw =
+      currentMode === 'interact' ? 0 : Math.sin(animTime * 0.48 + 0.9) * 0.04 * idleWeight;
+    const targetHeadYaw = THREE.MathUtils.clamp(
+      clampedLookX * 0.13 + idleHeadYaw,
+      -0.14,
+      0.14,
+    );
+
+    const airHeadPitch = airborne ? THREE.MathUtils.clamp(-velY * 0.012, -0.1, 0.08) : 0;
+    const revisitNod =
+      reactionKind === 'revisit' ? Math.sin(reactProgress * Math.PI * 2) * 0.085 * reactEnv : 0;
+    const discoverNod =
+      reactionKind === 'discover' ? -Math.sin(reactProgress * Math.PI) * 0.06 * reactEnv : 0;
+    const breathPitch = -breathWave * 0.022 * idleWeight;
+    const targetHeadPitch = THREE.MathUtils.clamp(
+      -clampedLookY * 0.08 + breathPitch + airHeadPitch + revisitNod + discoverNod,
+      -0.12,
+      0.12,
+    );
+
+    const curiousRoll =
+      reactionKind === 'curious'
+        ? 0.12 * reactEnv
+        : currentMode === 'interact'
+          ? 0.055 * (clampedLookX >= 0 ? 1 : -1)
+          : 0;
+    const targetHeadRoll = THREE.MathUtils.clamp(
+      curiousRoll - curTurnBank * 0.35 - walkWaddleZ * 0.38,
+      -0.15,
+      0.15,
+    );
+
+    // Head lags behind fast eye darts (classic eye-lead / head-follow principle)
+    curHeadYaw = THREE.MathUtils.damp(curHeadYaw, targetHeadYaw, 5.2, dt);
+    curHeadPitch = THREE.MathUtils.damp(curHeadPitch, targetHeadPitch, 5.8, dt);
+    curHeadRoll = THREE.MathUtils.damp(curHeadRoll, targetHeadRoll, 5.4, dt);
+
+    headPivot.rotation.set(curHeadPitch, curHeadYaw, curHeadRoll);
+
+    // --- 5. Peaked ears: breathing, stride drag, sprint sweep-back & natural twitch ---
     if (!reducedMotion) {
       earTwitchTimer -= dt;
       if (earTwitchTimer <= 0) {
-        earTwitchTimer = 2.8 + Math.random() * 3.8;
+        earTwitchTimer = 2.6 + Math.random() * 3.8;
         earTwitchSide = Math.random() > 0.5 ? 1 : -1;
         earTwitchPhase = 1.0;
       }
       earTwitchPhase = THREE.MathUtils.damp(earTwitchPhase, 0, 7.5, dt);
     }
-    const earBreath = Math.sin(animTime * 2.15 - 0.5) * 0.03 * idleWeight;
-    const earBounce = -Math.sin(animTime * strideFreq * 0.5 - 0.3) * 0.06 * curMoveBlend;
-    const earPerk = reactEnv * 0.14;
+    const earBreath = breathWave * 0.032 * idleWeight;
+    const earBounce = -Math.sin(gaitPhase - 0.35) * THREE.MathUtils.lerp(0.055, 0.09, curSprintBlend) * curMoveBlend;
+    const earAirDrag = airborne ? THREE.MathUtils.clamp(velY * 0.025, -0.18, 0.18) : 0;
+    const earSprintSweep = curSprintBlend * 0.16;
+    const earPerk =
+      reactEnv *
+      (reactionKind === 'curious' || reactionKind === 'discover' || reactionKind === 'celebrate'
+        ? 0.16
+        : 0.08);
     const twitchL = earTwitchSide < 0 ? Math.sin(earTwitchPhase * Math.PI * 3) * 0.18 * earTwitchPhase : 0;
     const twitchR = earTwitchSide > 0 ? Math.sin(earTwitchPhase * Math.PI * 3) * 0.18 * earTwitchPhase : 0;
-    earL.rotation.z = 0.24 + earBreath + earBounce - earPerk * 0.5 + twitchL;
-    earR.rotation.z = -0.24 - earBreath - earBounce + earPerk * 0.5 - twitchR;
-    earL.rotation.x = 0.08 + moveLeanX * 0.45 + earPerk * 0.4;
-    earR.rotation.x = 0.08 + moveLeanX * 0.45 + earPerk * 0.4;
+    earL.rotation.z = 0.24 + earBreath + earBounce - earPerk * 0.45 + twitchL;
+    earR.rotation.z = -0.24 - earBreath - earBounce + earPerk * 0.45 - twitchR;
+    earL.rotation.x = 0.08 + moveLeanX * 0.45 + earSprintSweep + earAirDrag + earPerk * 0.35;
+    earR.rotation.x = 0.08 + moveLeanX * 0.45 + earSprintSweep + earAirDrag + earPerk * 0.35;
 
-    // --- 5. Smooth clamped eye tracking (follows cursor / hologram / occasional camera glance) ---
+    // --- 6. Smooth clamped eye-lead tracking (faster than headPivot for lively focus) ---
     const maxOffsetX = 0.056;
     const maxOffsetY = 0.034;
-    const targetEyeX = reducedMotion ? 0 : THREE.MathUtils.clamp(lookX, -1, 1) * maxOffsetX;
-    const targetEyeY = reducedMotion ? 0 : THREE.MathUtils.clamp(lookY, -1, 1) * maxOffsetY;
-    curEyeOffsetX = THREE.MathUtils.damp(curEyeOffsetX, targetEyeX, 8.0, dt);
-    curEyeOffsetY = THREE.MathUtils.damp(curEyeOffsetY, targetEyeY, 8.0, dt);
+    const targetEyeX = clampedLookX * maxOffsetX;
+    const targetEyeY = clampedLookY * maxOffsetY;
+    curEyeOffsetX = THREE.MathUtils.damp(curEyeOffsetX, targetEyeX, 11.5, dt);
+    curEyeOffsetY = THREE.MathUtils.damp(curEyeOffsetY, targetEyeY, 11.5, dt);
 
     leftEye.position.x = -eyeBaseX + curEyeOffsetX;
     leftEye.position.y = eyeBaseY + curEyeOffsetY;
@@ -424,13 +620,19 @@ export function createCyberAvatar(): CyberAvatarHandle {
     rightGlow.position.x = eyeBaseX + curEyeOffsetX * 0.92;
     rightGlow.position.y = eyeBaseY + curEyeOffsetY * 0.92;
 
-    // Subtle mouth follow & happy bounce
+    // Subtle mouth follow & joyful reaction pulse
     mouthMesh.position.x = curEyeOffsetX * 0.42;
-    mouthMesh.position.y = 1.07 + curEyeOffsetY * 0.25 + (reactEnv > 0.05 ? reactEnv * 0.025 : 0);
-    const mouthScale = 1.0 + (reactionKind === 'discover' || reactionKind === 'celebrate' ? reactEnv * 0.2 : 0);
+    mouthMesh.position.y = mouthBaseY + curEyeOffsetY * 0.25 + (reactEnv > 0.05 ? reactEnv * 0.024 : 0);
+    const mouthScale =
+      1.0 +
+      (reactionKind === 'discover' || reactionKind === 'celebrate'
+        ? reactEnv * 0.24
+        : reactionKind === 'revisit'
+          ? reactEnv * 0.1
+          : 0);
     mouthMesh.scale.set(mouthScale, mouthScale, 1);
 
-    // --- 6. Smooth damped blinking (with occasional natural double-blink) ---
+    // --- 7. Smooth damped blinking (occasional natural double-blink) ---
     if (!reducedMotion) {
       blinkTimer -= dt;
       if (blinkTimer <= 0) {
@@ -451,31 +653,53 @@ export function createCyberAvatar(): CyberAvatarHandle {
 
     const baseEyeOpen =
       reactionKind === 'click' || reactionKind === 'discover' || reactionKind === 'celebrate'
-        ? 1.16
-        : currentMode === 'explore'
-          ? 0.78
-          : 1.0;
+        ? 1.18
+        : reactionKind === 'curious'
+          ? 1.08
+          : currentMode === 'intro'
+            ? THREE.MathUtils.lerp(0.14, 1.0, introWake)
+            : currentMode === 'explore'
+              ? 0.78
+              : 1.0;
     const targetEyeScaleY = blinkAmount > 0.5 ? 0.1 : baseEyeOpen;
     curEyeScaleY = THREE.MathUtils.damp(curEyeScaleY, targetEyeScaleY, blinkAmount > 0.5 ? 36 : 18, dt);
 
     leftEye.scale.y = curEyeScaleY;
     rightEye.scale.y = curEyeScaleY;
-    leftGlow.scale.y = curEyeScaleY;
-    rightGlow.scale.y = curEyeScaleY;
+    leftGlow.scale.y = curEyeScaleY * 0.92 + 0.08;
+    rightGlow.scale.y = curEyeScaleY * 0.92 + 0.08;
 
-    // --- 7. Halo float, spin surge & scale response ---
+    // Subtle breathing luminescence on the glowing eyes
+    if (currentMode !== 'interact') {
+      const eyePulse = reducedMotion ? 1 : 0.92 + 0.08 * Math.sin(animTime * 2.1);
+      const wakeGlow = THREE.MathUtils.lerp(0.05, 0.62, introWake * introWake);
+      glowMat.opacity = wakeGlow * eyePulse;
+    }
+
+    // --- 8. Halo float, phase-lagged breathing bob, spin surge & scale response ---
     const targetHaloSpeed =
-      reactionKind === 'discover' || reactionKind === 'celebrate'
-        ? 3.8
-        : currentMode === 'interact'
-          ? 1.9
-          : 0.8 + curMoveBlend * 0.5;
+      reactionKind === 'celebrate'
+        ? 5.2
+        : reactionKind === 'discover'
+          ? 3.8
+          : reactionKind === 'revisit'
+            ? 2.4
+            : currentMode === 'interact'
+              ? 1.9
+              : 0.8 + curMoveBlend * THREE.MathUtils.lerp(0.5, 1.15, curSprintBlend);
     curHaloSpeed = THREE.MathUtils.damp(curHaloSpeed, targetHaloSpeed, 5, dt);
-    const targetHaloScale = 1.0 + reactEnv * 0.22 + (currentMode === 'interact' ? 0.08 : 0);
+    const targetHaloScale =
+      1.0 +
+      reactEnv * (reactionKind === 'celebrate' ? 0.3 : 0.2) +
+      (currentMode === 'interact' ? 0.08 : 0);
     curHaloScale = THREE.MathUtils.damp(curHaloScale, targetHaloScale, 7, dt);
 
+    const targetHaloLag = -chestLift * 0.025 + (airborne ? -velY * 0.008 : 0);
+    curHaloLagY = THREE.MathUtils.damp(curHaloLagY, targetHaloLag, 4.5, dt);
+
     haloRing.rotation.z += curHaloSpeed * (reducedMotion ? 0 : dt);
-    haloRing.position.y = 2.02 + Math.sin(animTime * 3.0) * 0.05 + reactEnv * 0.08;
+    haloRing.position.y =
+      2.02 - HEAD_PIVOT_Y + Math.sin(animTime * 2.8) * 0.048 + reactEnv * 0.08 + curHaloLagY;
     haloRing.scale.setScalar(curHaloScale);
   };
 
@@ -493,17 +717,21 @@ export function createCyberAvatar(): CyberAvatarHandle {
     geos.forEach((g) => g.dispose());
     mats.forEach((m) => m.dispose());
     mouthTex.dispose();
+    eyeGlowTex.dispose();
   };
 
   return {
     group,
     bodyGroup,
+    headPivot,
     facePlane,
     leftEye,
     rightEye,
     mouthMesh,
     haloRing,
     setExpression,
+    setIntroWake,
+    triggerLanding,
     triggerReaction,
     update,
     dispose,

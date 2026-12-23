@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 
 /**
- * Post-processing shader pass (used on GPUs after UnrealBloomPass):
- * - Subtle outer-corner chromatic aberration (keeps center sharp)
- * - Soft cinema vignette framing the neon plaza
- * - Triggerable micro horizontal glitch burst on transitions / discovery
+ * Post-processing shader pass (used on GPUs after selective UnrealBloomPass):
+ * - Subtle outer-edge chromatic aberration (keeps center HUD & displays razor sharp)
+ * - Intentional glitch bursts: RGB split, horizontal slice tearing, block displacement & static band
+ * - 8-tap selective periphery optical depth of field during focus/intro transitions
+ * - Gentle CRT scanlines + cinematic vignette
+ * - Cyberpunk color grading: deep indigo-blacks, rich neon reds, electric cyan & controlled purple
  */
 export const CyberPostShader = {
   uniforms: {
@@ -33,56 +35,109 @@ export const CyberPostShader = {
       return fract(sin(n) * 43758.5453123);
     }
 
+    float rand2(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
     void main() {
       vec2 uv = vUv;
-      float g = uReducedMotion > 0.5 ? 0.0 : uGlitch;
+      float g = uReducedMotion > 0.5 ? 0.0 : clamp(uGlitch, 0.0, 1.0);
       float dof = uReducedMotion > 0.5 ? 0.0 : clamp(uDof, 0.0, 1.0);
 
-      // Triggered horizontal slice shift during intro skip / teleport / discovery
-      if (g > 0.005) {
-        float row = floor(uv.y * 28.0);
-        float noise = rand(row + floor(uTime * 28.0));
-        if (noise > 0.72) {
-          uv.x += (rand(row * 3.1 + uTime) - 0.5) * 0.045 * g;
+      // Intentional digital glitch burst: sparse horizontal tearing + brief pixel-block offset
+      float interference = 0.0;
+      if (g > 0.008) {
+        float tStep = floor(uTime * 26.0);
+        float row = floor(uv.y * 30.0);
+        float rowNoise = rand(row + tStep * 1.7);
+        if (rowNoise > 0.74) {
+          uv.x += (rand(row * 3.1 + tStep) - 0.5) * 0.048 * g;
         }
+
+        // Brief coarse pixel-block displacement during stronger glitch peaks
+        if (g > 0.14) {
+          vec2 blockId = floor(uv * vec2(24.0, 15.0));
+          float bNoise = rand2(blockId + tStep * 0.37);
+          if (bNoise > 0.90) {
+            uv.x += (rand2(blockId + 9.2) - 0.5) * 0.035 * g;
+            uv.y += (rand2(blockId + 4.7) - 0.5) * 0.012 * g;
+          }
+        }
+
+        // Sweeping horizontal digital interference band
+        float bandY = fract(uTime * 1.35);
+        float bandMask = exp(-abs(uv.y - bandY) * 28.0);
+        interference = bandMask * g * 0.24;
       }
 
-      // Subtle corner-only chromatic aberration (never blurs center HUD/text)
-      vec2 dir = uv - 0.5;
-      float edgeDist = dot(dir, dir) * 2.2;
-      float ca = (0.0014 + g * 0.011) * edgeDist;
+      // Clamp displaced UVs safely inside screen
+      vec2 sampleUv = clamp(uv, 0.001, 0.999);
+      vec2 dir = sampleUv - 0.5;
+      float edgeDist = dot(dir, dir) * 2.15;
 
-      float r = texture2D(tDiffuse, uv - dir * ca).r;
-      float gr = texture2D(tDiffuse, uv).g;
-      float b = texture2D(tDiffuse, uv + dir * ca).b;
+      // Subtle corner-only chromatic aberration; widens intentionally during glitches
+      float ca = (0.0015 + g * 0.016) * edgeDist + g * 0.0028;
+      vec2 off = dir * ca;
+
+      float r = texture2D(tDiffuse, clamp(sampleUv - off, 0.001, 0.999)).r;
+      float gr = texture2D(tDiffuse, sampleUv).g;
+      float b = texture2D(tDiffuse, clamp(sampleUv + off, 0.001, 0.999)).b;
       vec3 col = vec3(r, gr, b);
 
-      // Subtle optical periphery depth of field (keeps central subject & text sharp)
+      // Selective 8-tap optical periphery depth of field (keeps focal center crisp)
       if (dof > 0.02) {
-        float ringMask = smoothstep(0.28, 0.92, length(dir * vec2(1.05, 1.25)));
-        float rad = dof * ringMask * 0.0042;
-        if (rad > 0.0002) {
-          vec3 blur = (
-            texture2D(tDiffuse, uv + vec2(rad, 0.0)).rgb +
-            texture2D(tDiffuse, uv - vec2(rad, 0.0)).rgb +
-            texture2D(tDiffuse, uv + vec2(0.0, rad)).rgb +
-            texture2D(tDiffuse, uv - vec2(0.0, rad)).rgb
-          ) * 0.25;
-          col = mix(col, blur, ringMask * dof * 0.78);
+        float ringMask = smoothstep(0.32, 0.95, length(dir * vec2(1.06, 1.24)));
+        float rad = dof * ringMask * 0.0052;
+        if (rad > 0.00025) {
+          vec3 blur =
+            texture2D(tDiffuse, clamp(sampleUv + vec2( rad, 0.0), 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2(-rad, 0.0), 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2(0.0,  rad), 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2(0.0, -rad), 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2( rad,  rad) * 0.707, 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2(-rad,  rad) * 0.707, 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2( rad, -rad) * 0.707, 0.001, 0.999)).rgb +
+            texture2D(tDiffuse, clamp(sampleUv + vec2(-rad, -rad) * 0.707, 0.001, 0.999)).rgb;
+          col = mix(col, blur * 0.125, ringMask * dof * 0.76);
         }
       }
 
-      // Gentle optical vignette pulling focus toward the neon plaza
-      float vig = 1.0 - smoothstep(0.42, 1.08, length(dir * vec2(1.18, 1.05)));
-      col *= mix(0.68, 1.0, vig);
+      // Add brief digital interference shimmer strictly inside glitch bursts
+      if (interference > 0.002) {
+        float staticNoise = rand2(vec2(sampleUv.x * 240.0, sampleUv.y * 180.0 + uTime * 31.0));
+        col += vec3(0.18, 0.78, 0.92) * staticNoise * interference;
+      }
 
-      // Tiny film grain shimmer
+      // Gentle CRT scanline modulation (subtle so hologram typography stays legible)
+      float scan = 0.986 + 0.014 * sin(vUv.y * 760.0);
+      col *= scan;
+
+      // Cinematic cyberpunk color grading:
+      // 1) Deep rich blue-violet blacks with clean contrast toe
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = mix(col, pow(max(col, vec3(0.0)), vec3(1.06)), 0.42);
+      // 2) Subtle cool-indigo shadow tint + controlled purple upper-mid highlight kiss
+      float shadowMask = 1.0 - smoothstep(0.0, 0.34, luma);
+      float highMask = smoothstep(0.42, 0.92, luma) * (1.0 - smoothstep(0.85, 1.35, luma));
+      col += vec3(0.006, 0.003, 0.018) * shadowMask;
+      col += vec3(0.022, 0.005, 0.036) * highMask * 0.55;
+      // 3) Gentle saturation lift for rich neon reds & electric cyan
+      float gradedLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = max(vec3(0.0), mix(vec3(gradedLuma), col, 1.11));
+      // 4) Smooth shoulder highlight rolloff so neon peaks stay vivid instead of washing white
+      col = col / (vec3(1.0) + col * 0.16);
+
+      // Cinematic elliptical vignette framing the neon plaza
+      float vig = 1.0 - smoothstep(0.40, 1.06, length(dir * vec2(1.16, 1.06)));
+      col *= mix(0.60, 1.0, vig);
+
+      // Ultra-fine film grain preventing dark gradient banding
       if (uReducedMotion < 0.5) {
-        float grain = (rand(uv.x * 317.0 + uv.y * 913.0 + fract(uTime) * 53.0) - 0.5) * 0.022;
+        float grain = (rand2(vec2(vUv.x * 413.0, vUv.y * 719.0) + fract(uTime) * 41.0) - 0.5) * 0.018;
         col += grain;
       }
 
-      gl_FragColor = vec4(col, 1.0);
+      gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
     }
   `,
 };

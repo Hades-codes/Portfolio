@@ -1,8 +1,10 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { Volume2, VolumeX } from 'lucide-react';
+import { Terminal } from 'lucide-react';
 import type { NavMode, PhaseMode, VirtualInputState } from '../../scene/cyberCity/CyberCityEngine';
 import type { StationMeta } from '../../scene/cyberCity/cyberStations';
 import { PROJECTS } from '../../data/projects';
+import { ProjectRadar, type RadarTelemetry } from './ProjectRadar';
+import { AudioControl } from './AudioControl';
 
 export interface ToastNotice {
   id: number;
@@ -18,18 +20,31 @@ interface CyberHUDProps {
   navMode: NavMode;
   nearbyStation: StationMeta | null;
   visitedCount: number;
+  visitedIds: ReadonlySet<string>;
   totalStations: number;
   activeProjectId: string | null;
+  trackedStationId: string | null;
+  getRadarState: () => RadarTelemetry;
   audioEnabled: boolean;
+  audioVolume: number;
+  ambientEnabled: boolean;
   toast: ToastNotice | null;
+  unlockBanner?: { id: number; sequence: string; title: string; isComplete?: boolean } | null;
   modalOpen: boolean;
   onSkipIntro: () => void;
   onChangeNav: (mode: NavMode) => void;
+  contactOpen: boolean;
+  onOpenContact: () => void;
   onSelectProjectStation: (id: string, openModal?: boolean) => void;
+  onTrackStation: (stationId: string | null) => void;
+  onFaceStation: (stationId: string) => void;
   onInteractNearby: () => void;
   onToggleAudio: () => void;
+  onChangeVolume: (next: number) => void;
+  onToggleAmbient: () => void;
   onVirtualInput: (partial: Partial<VirtualInputState>) => void;
   onJump: () => void;
+  onOpenTerminal: () => void;
   onDismissToast: () => void;
 }
 
@@ -40,18 +55,31 @@ export function CyberHUD({
   navMode,
   nearbyStation,
   visitedCount,
+  visitedIds,
   totalStations,
   activeProjectId,
+  trackedStationId,
+  getRadarState,
   audioEnabled,
+  audioVolume,
+  ambientEnabled,
   toast,
+  unlockBanner,
   modalOpen,
   onSkipIntro,
   onChangeNav,
+  contactOpen,
+  onOpenContact,
   onSelectProjectStation,
+  onTrackStation,
+  onFaceStation,
   onInteractNearby,
   onToggleAudio,
+  onChangeVolume,
+  onToggleAmbient,
   onVirtualInput,
   onJump,
+  onOpenTerminal,
   onDismissToast,
 }: CyberHUDProps) {
   const showPlayControls = isLoaded && phase === 'active' && !modalOpen;
@@ -110,27 +138,78 @@ export function CyberHUD({
         )}
       </AnimatePresence>
 
-      {/* INTRO SKIP PILL (matches SAMSY intro Screenshot 1) */}
+      {/* CINEMATIC GAME OPENING (letterbox bars, delayed title reveal & Skip / Enter City) */}
       <AnimatePresence>
         {isLoaded && phase === 'intro' && (
           <motion.div
-            key="intro-skip"
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 10 }}
-            transition={{ duration: 0.35 }}
-            className="pointer-events-auto absolute inset-x-0 bottom-5 z-30 flex flex-col items-center gap-3 px-4"
+            key="intro-cinema-frame"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
+            className="pointer-events-none absolute inset-0 z-30 flex flex-col justify-between"
           >
-            <p className="font-mono-tabular text-[11px] tracking-[0.16em] text-[#FF2952] uppercase hud-red-glow">
-              Press any movement key or click skip to enter city
-            </p>
-            <button
-              type="button"
-              onClick={onSkipIntro}
-              className="hud-red-box-glow min-h-[42px] rounded-full bg-[#FF0033] px-10 py-2 font-display text-sm font-bold tracking-[0.18em] text-[#07060D] uppercase transition-transform hover:scale-105 active:scale-95"
+            {/* Top cinema letterbox bar */}
+            <motion.div
+              initial={{ y: '-100%' }}
+              animate={{ y: '0%' }}
+              exit={{ y: '-100%' }}
+              transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
+              className="flex h-[clamp(30px,5.5vh,50px)] w-full items-center justify-between border-b border-[#FF0033]/25 bg-[#04030A]/92 px-5 md:px-7"
             >
-              Skip
-            </button>
+              <span className="font-mono-tabular text-[10px] tracking-[0.26em] text-[#FF0033]/85 uppercase">
+                Sector 01 · Awakening
+              </span>
+              <span className="font-mono-tabular hidden text-[10px] tracking-[0.24em] text-[#22D3EE]/80 uppercase sm:inline">
+                Interactive 3D Portfolio
+              </span>
+            </motion.div>
+
+            {/* Bottom reveal title + action pill + bottom letterbox bar */}
+            <div className="flex flex-col items-center">
+              {/* Delayed title lockup rises gently as camera pulls back to reveal the city */}
+              <motion.div
+                initial={{ opacity: 0, y: 18 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 10 }}
+                transition={{ delay: 2.35, duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
+                className="mb-4 text-center"
+              >
+                <p className="font-mono-tabular text-[10px] tracking-[0.34em] text-[#22D3EE] uppercase">
+                  Full-Stack · Real-Time AI · ML Systems
+                </p>
+                <h2 className="font-cyber hud-red-glow mt-1 text-[clamp(1.75rem,5.4vw,3.15rem)] leading-none font-extrabold tracking-[0.08em] text-[#FF0033]">
+                  VINEET © 26’
+                </h2>
+              </motion.div>
+
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 8 }}
+                transition={{ delay: 0.45, duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+                className="pointer-events-auto mb-3 flex flex-col items-center gap-2 px-4"
+              >
+                <button
+                  type="button"
+                  onClick={onSkipIntro}
+                  className="hud-red-box-glow min-h-[40px] rounded-full bg-[#FF0033] px-9 py-2 font-display text-xs font-bold tracking-[0.2em] text-[#07060D] uppercase transition-transform hover:scale-105 active:scale-95 sm:text-sm"
+                >
+                  Enter City
+                </button>
+                <p className="font-mono-tabular text-[10px] tracking-[0.18em] text-[#E2E8F0]/75 uppercase">
+                  WASD / Arrows to walk · Skip anytime
+                </p>
+              </motion.div>
+
+              <motion.div
+                initial={{ y: '100%' }}
+                animate={{ y: '0%' }}
+                exit={{ y: '100%' }}
+                transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
+                className="h-[clamp(22px,4.2vh,38px)] w-full border-t border-[#FF0033]/25 bg-[#04030A]/92"
+              />
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -160,20 +239,20 @@ export function CyberHUD({
             </p>
           </div>
 
-          {/* Center: Minimal Floating Mode Nav — EXPLORE | WORKS | ABOUT */}
+          {/* Center: Minimal Floating Mode Nav — EXPLORE | WORKS | ABOUT | CONTACT */}
           <nav
             aria-label="World navigation"
-            className="pointer-events-auto mx-auto flex items-center gap-2 sm:gap-5 md:mx-0 md:absolute md:left-1/2 md:top-5 md:-translate-x-1/2"
+            className="pointer-events-auto mx-auto flex items-center gap-1.5 sm:gap-4 md:mx-0 md:absolute md:left-1/2 md:top-5 md:-translate-x-1/2"
           >
             {(['explore', 'works', 'about'] as NavMode[]).map((mode) => {
-              const active = navMode === mode;
+              const active = navMode === mode && !contactOpen;
               return (
                 <button
                   key={mode}
                   type="button"
                   onClick={() => onChangeNav(mode)}
                   aria-current={active ? 'page' : undefined}
-                  className={`min-h-[38px] whitespace-nowrap rounded-full px-5 py-1.5 font-display text-sm font-bold tracking-[0.14em] uppercase transition-all ${
+                  className={`min-h-[36px] whitespace-nowrap rounded-full px-3 py-1.5 font-display text-[11px] font-bold tracking-[0.12em] uppercase transition-all sm:min-h-[38px] sm:px-5 sm:text-sm sm:tracking-[0.14em] ${
                     active
                       ? 'hud-red-box-glow bg-[#FF0033] text-[#07060D]'
                       : 'text-[#FF0033] hud-red-glow hover:bg-[#FF0033]/15'
@@ -183,6 +262,18 @@ export function CyberHUD({
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={onOpenContact}
+              aria-current={contactOpen ? 'page' : undefined}
+              className={`min-h-[36px] whitespace-nowrap rounded-full px-3 py-1.5 font-display text-[11px] font-bold tracking-[0.12em] uppercase transition-all sm:min-h-[38px] sm:px-5 sm:text-sm sm:tracking-[0.14em] ${
+                contactOpen
+                  ? 'hud-cyan-box-glow bg-[#22D3EE] text-[#07060D]'
+                  : 'text-[#22D3EE] hover:bg-[#22D3EE]/15'
+              }`}
+            >
+              Contact
+            </button>
           </nav>
 
           {/* Right slot reserved for Quest / Discovery Toast */}
@@ -219,9 +310,33 @@ export function CyberHUD({
         )}
       </AnimatePresence>
 
+      {/* BRIEF ACCESS-GRANTED ARTIFACT UNLOCK OVERLAY (non-blocking) */}
+      <AnimatePresence>
+        {unlockBanner && isLoaded && (
+          <motion.div
+            key={`unlock-${unlockBanner.id}`}
+            initial={{ opacity: 0, y: -18, scale: 0.94 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -12, scale: 0.96 }}
+            transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+            className="pointer-events-none absolute inset-x-0 top-20 z-50 flex justify-center px-4 md:top-20"
+            aria-live="polite"
+          >
+            <div className="hud-cyan-box-glow border border-[#22D3EE] bg-[#06111B]/92 px-5 py-2.5 text-center font-mono-tabular">
+              <p className="text-[10px] font-bold tracking-[0.26em] text-[#22D3EE] uppercase">
+                {unlockBanner.isComplete ? 'All Artifacts Unlocked · Access Granted' : `Access Granted · Node ${unlockBanner.sequence}`}
+              </p>
+              <p className="font-display mt-0.5 text-sm font-bold tracking-[0.08em] text-white uppercase">
+                {unlockBanner.title}
+              </p>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* MID-LEFT INTERACTIVE RED CONTROL PAD (Desktop clickable + Mobile touch controls) */}
       {showPlayControls && (
-        <div className="pointer-events-auto absolute bottom-20 left-4 z-30 flex flex-col gap-3 sm:bottom-auto sm:left-6 sm:top-[38%]">
+        <div className="pointer-events-auto absolute bottom-20 left-4 z-30 flex touch-none select-none flex-col gap-3 sm:bottom-auto sm:left-6 sm:top-[38%]">
           <div className="flex items-center gap-3">
             <div className="grid grid-cols-3 gap-1">
               <div />
@@ -282,7 +397,7 @@ export function CyberHUD({
         </div>
       )}
 
-      {/* PROXIMITY INTERACTION PROMPT (centered lower edge) */}
+      {/* PROXIMITY INTERACTION PROMPT — reveals project info when approaching portal */}
       <AnimatePresence>
         {showPlayControls && nearbyStation && navMode === 'explore' && (
           <motion.div
@@ -296,13 +411,18 @@ export function CyberHUD({
             <button
               type="button"
               onClick={onInteractNearby}
-              className="hud-cyan-box-glow flex min-h-[44px] items-center gap-3 rounded-full border border-[#22D3EE] bg-[#07060D]/92 px-6 py-2 font-display text-sm font-bold tracking-[0.12em] text-[#22D3EE] uppercase transition-transform hover:scale-105 active:scale-95"
+              className="hud-cyan-box-glow flex min-h-[48px] items-center gap-3.5 rounded-full border border-[#22D3EE] bg-[#07060D]/92 px-5 py-2 text-left transition-transform hover:scale-105 active:scale-95"
             >
-              <span className="rounded bg-[#22D3EE] px-2 py-0.5 font-mono-tabular text-xs font-bold text-[#07060D]">
+              <span className="shrink-0 rounded bg-[#22D3EE] px-2.5 py-1 font-mono-tabular text-xs font-bold text-[#07060D]">
                 E
               </span>
-              <span>
-                Open {nearbyStation.shortTitle}
+              <span className="flex flex-col leading-tight">
+                <span className="font-mono-tabular text-[10px] tracking-[0.14em] text-[#22D3EE]/90 uppercase">
+                  {nearbyStation.sequence} · {nearbyStation.category}
+                </span>
+                <span className="font-display text-sm font-bold tracking-[0.08em] text-white uppercase">
+                  Open {nearbyStation.shortTitle}
+                </span>
               </span>
             </button>
           </motion.div>
@@ -365,25 +485,47 @@ export function CyberHUD({
         )}
       </AnimatePresence>
 
-      {/* BOTTOM-RIGHT AUDIO MUTE CORNER TAB (matches SAMSY corner button) */}
+      {/* BOTTOM-RIGHT TERMINAL + AUDIO MUTE CORNER CONTROLS */}
       {isLoaded && (
-        <div className="pointer-events-auto absolute right-0 bottom-0 z-30">
-          <button
-            type="button"
-            onClick={onToggleAudio}
-            aria-label={audioEnabled ? 'Mute sound effects and ambient synth' : 'Enable sound effects and ambient synth'}
-            aria-pressed={audioEnabled}
-            className="flex h-12 w-12 items-center justify-center rounded-tl-xl bg-[#FF0033] text-[#07060D] transition-colors hover:bg-[#FF2952]"
-          >
-            {audioEnabled ? <Volume2 className="h-5 w-5" /> : <VolumeX className="h-5 w-5" />}
-          </button>
+        <div className="pointer-events-auto absolute right-0 bottom-0 z-30 flex items-end gap-2">
+          {!modalOpen && (
+            <button
+              type="button"
+              onClick={onOpenTerminal}
+              aria-label="Open interactive terminal (press slash key)"
+              className="mb-2 flex h-9 items-center gap-1.5 border border-[#22D3EE]/55 bg-[#07060D]/90 px-2.5 font-mono-tabular text-[10px] font-bold tracking-[0.12em] text-[#22D3EE] uppercase transition-colors hover:border-[#FF0033] hover:text-[#FF2952]"
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Shell</span>
+              <span className="border border-[#22D3EE]/40 px-1 text-[9px]">/</span>
+            </button>
+          )}
+          <AudioControl
+            audioEnabled={audioEnabled}
+            volume={audioVolume}
+            ambientEnabled={ambientEnabled}
+            onToggleAudio={onToggleAudio}
+            onChangeVolume={onChangeVolume}
+            onToggleAmbient={onToggleAmbient}
+          />
         </div>
+      )}
+
+      {/* Interactive circular project radar HUD (bottom-right desktop, top-right mobile) */}
+      {showPlayControls && (
+        <ProjectRadar
+          getRadarState={getRadarState}
+          visitedIds={visitedIds}
+          trackedStationId={trackedStationId}
+          onTrackStation={onTrackStation}
+          onFaceStation={onFaceStation}
+        />
       )}
 
       {/* Quiet bottom-left control hint on desktop */}
       {showPlayControls && (
         <p className="font-mono-tabular pointer-events-none absolute bottom-3 left-6 z-20 hidden text-[10px] tracking-[0.12em] text-[#FF2952]/80 uppercase md:block">
-          Drag mouse to orbit · Scroll to zoom · Click any shrine or press E
+          Drag mouse to orbit · Scroll to zoom · Press E to inspect · Press / for terminal
         </p>
       )}
     </div>

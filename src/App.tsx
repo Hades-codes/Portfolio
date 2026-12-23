@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig } from 'framer-motion';
 import { getProjectBySlug, type ProjectRecord } from './data/projects';
 import { uiAudio } from './audio/uiAudio';
@@ -10,9 +10,25 @@ import {
 } from './scene/cyberCity/CyberCityEngine';
 import type { StationMeta } from './scene/cyberCity/cyberStations';
 import { CyberHUD, type ToastNotice } from './components/cyber/CyberHUD';
-import { ProjectTerminalModal } from './components/cyber/ProjectTerminalModal';
-import { AboutHoloModal } from './components/cyber/AboutHoloModal';
+import type { RadarTelemetry } from './components/cyber/ProjectRadar';
 import { WebGLFallback } from './components/cyber/WebGLFallback';
+
+const ProjectTerminalModal = lazy(() =>
+  import('./components/cyber/ProjectTerminalModal').then((m) => ({
+    default: m.ProjectTerminalModal,
+  })),
+);
+const AboutHoloModal = lazy(() =>
+  import('./components/cyber/AboutHoloModal').then((m) => ({ default: m.AboutHoloModal })),
+);
+const ContactTerminalModal = lazy(() =>
+  import('./components/cyber/ContactTerminalModal').then((m) => ({
+    default: m.ContactTerminalModal,
+  })),
+);
+const HackerTerminal = lazy(() =>
+  import('./components/cyber/HackerTerminal').then((m) => ({ default: m.HackerTerminal })),
+);
 
 const TOTAL_STATIONS = 6;
 
@@ -25,6 +41,8 @@ export function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CyberCityEngine | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const unlockTimerRef = useRef<number | null>(null);
+  const readyTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
   const visitedRef = useRef<Set<string>>(new Set());
 
@@ -39,9 +57,21 @@ export function App() {
     return slug ? getProjectBySlug(slug) ?? null : null;
   });
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [contactOpen, setContactOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [visitedCount, setVisitedCount] = useState(0);
+  const [visitedIds, setVisitedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [trackedStationId, setTrackedStationId] = useState<string | null>(null);
   const [audioEnabled, setAudioEnabled] = useState(false);
+  const [audioVolume, setAudioVolume] = useState(() => uiAudio.getVolume());
+  const [ambientEnabled, setAmbientEnabled] = useState(() => uiAudio.isAmbientEnabled());
   const [toast, setToast] = useState<ToastNotice | null>(null);
+  const [unlockBanner, setUnlockBanner] = useState<{
+    id: number;
+    sequence: string;
+    title: string;
+    isComplete?: boolean;
+  } | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
 
   const pushToast = useCallback((kicker: string, title: string) => {
@@ -60,8 +90,22 @@ export function App() {
       visitedRef.current.add(id);
       const count = visitedRef.current.size;
       setVisitedCount(count);
+      setVisitedIds(new Set(visitedRef.current));
       uiAudio.playDiscovery();
       pushToast(`DISCOVERY ${count}/${TOTAL_STATIONS}`, title);
+
+      const seq = id === 'about' ? '06' : getProjectBySlug(id)?.sequence ?? `0${count}`;
+      if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current);
+      setUnlockBanner({
+        id: Date.now(),
+        sequence: seq,
+        title,
+        isComplete: count >= TOTAL_STATIONS,
+      });
+      unlockTimerRef.current = window.setTimeout(() => {
+        setUnlockBanner(null);
+        unlockTimerRef.current = null;
+      }, 2400);
     },
     [pushToast],
   );
@@ -100,9 +144,11 @@ export function App() {
   );
 
   const closeModals = useCallback(() => {
-    uiAudio.playTransition(-1);
+    uiAudio.playModalClose();
     setActiveProject(null);
     setAboutOpen(false);
+    setContactOpen(false);
+    setTerminalOpen(false);
     engineRef.current?.exitFocus();
     if (window.location.pathname !== '/') {
       window.history.pushState({}, '', '/');
@@ -119,14 +165,25 @@ export function App() {
       engine = new CyberCityEngine(el, {
         onLoadProgress: (pct) => setLoadProgress(pct),
         onReady: () => {
-          window.setTimeout(() => setIsLoaded(true), 320);
+          if (readyTimerRef.current !== null) window.clearTimeout(readyTimerRef.current);
+          readyTimerRef.current = window.setTimeout(() => {
+            readyTimerRef.current = null;
+            setIsLoaded(true);
+            engineRef.current?.startIntro();
+          }, 320);
         },
-        onNearbyStation: (st) => setNearbyStation(st),
+        onNearbyStation: (st) => {
+          setNearbyStation((prev) => {
+            if (st && prev?.id !== st.id) uiAudio.playHoloActivate();
+            return st;
+          });
+        },
         onSelectStation: (st) => openStationMeta(st),
         onTutorialComplete: () => {
           setPhase('active');
           pushToast('SYSTEM READY', 'TUTORIAL COMPLETED!');
         },
+        onTrackedStationChange: (id) => setTrackedStationId(id),
         onContextLost: () => setWebglFailed(true),
         onContextRestored: () => setWebglFailed(false),
       });
@@ -146,16 +203,52 @@ export function App() {
       engine?.dispose();
       engineRef.current = null;
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current);
+      if (readyTimerRef.current !== null) window.clearTimeout(readyTimerRef.current);
       uiAudio.dispose();
     };
     // Intentionally initialize once to keep WebGL context stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep engine informed when any modal blocks player movement
+  // Keep engine informed when any modal or terminal blocks player movement
   useEffect(() => {
-    engineRef.current?.setModalOpen(Boolean(activeProject) || aboutOpen);
-  }, [activeProject, aboutOpen]);
+    engineRef.current?.setModalOpen(
+      Boolean(activeProject) || aboutOpen || contactOpen || terminalOpen,
+    );
+  }, [activeProject, aboutOpen, contactOpen, terminalOpen]);
+
+  // Global "/" shortcut to open the futuristic hacker terminal (never hijacks inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (!terminalOpen) {
+        uiAudio.playModalOpen();
+        setActiveProject(null);
+        setAboutOpen(false);
+        setContactOpen(false);
+        setPhase('active');
+        engineRef.current?.skipIntro();
+        setTerminalOpen(true);
+        if (window.location.pathname !== '/') {
+          window.history.pushState({}, '', '/');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [terminalOpen]);
 
   // Browser back/forward support for /works/:slug
   useEffect(() => {
@@ -165,11 +258,16 @@ export function App() {
         const proj = getProjectBySlug(slug);
         if (proj) {
           setAboutOpen(false);
+          setContactOpen(false);
+          setTerminalOpen(false);
           setActiveProject(proj);
+          engineRef.current?.enterFocusForStation(proj.slug);
           return;
         }
       }
       setActiveProject(null);
+      setContactOpen(false);
+      engineRef.current?.exitFocus();
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -186,6 +284,7 @@ export function App() {
       uiAudio.playTick();
       setActiveProject(null);
       setAboutOpen(false);
+      setContactOpen(false);
       setNavMode(mode);
       setPhase('active');
       engineRef.current?.setNavMode(mode);
@@ -225,6 +324,19 @@ export function App() {
     setAudioEnabled(ok);
   }, [audioEnabled]);
 
+  const handleChangeVolume = useCallback((next: number) => {
+    setAudioVolume(next);
+    uiAudio.setVolume(next);
+  }, []);
+
+  const handleToggleAmbient = useCallback(() => {
+    setAmbientEnabled((prev) => {
+      const next = !prev;
+      uiAudio.setAmbientEnabled(next);
+      return next;
+    });
+  }, []);
+
   const handleVirtualInput = useCallback((partial: Partial<VirtualInputState>) => {
     engineRef.current?.setVirtualInput(partial);
   }, []);
@@ -234,7 +346,56 @@ export function App() {
     engineRef.current?.triggerJump();
   }, []);
 
-  const modalOpen = Boolean(activeProject) || aboutOpen;
+  const handleOpenTerminal = useCallback(() => {
+    uiAudio.playModalOpen();
+    setActiveProject(null);
+    setAboutOpen(false);
+    setContactOpen(false);
+    setPhase('active');
+    engineRef.current?.skipIntro();
+    setTerminalOpen(true);
+  }, []);
+
+  const handleOpenAboutFromTerminal = useCallback(() => {
+    uiAudio.playModalOpen();
+    setActiveProject(null);
+    setAboutOpen(true);
+    setPhase('active');
+    engineRef.current?.focusOnStation('about', false);
+    engineRef.current?.markVisited('about');
+    recordDiscovery('about', 'About');
+  }, [recordDiscovery]);
+
+  const handleTriggerGlitch = useCallback((strength?: number) => {
+    engineRef.current?.triggerGlitch(strength);
+  }, []);
+
+  const getRadarState = useCallback((): RadarTelemetry => {
+    if (engineRef.current) return engineRef.current.getRadarState();
+    return { x: 0, z: 10.6, playerYaw: Math.PI, camYaw: 0, nearbyId: null };
+  }, []);
+
+  const handleTrackStation = useCallback((stationId: string | null) => {
+    uiAudio.playTick();
+    setTrackedStationId(stationId);
+    engineRef.current?.setTrackedStation(stationId);
+  }, []);
+
+  const handleFaceStation = useCallback((stationId: string) => {
+    uiAudio.playTick();
+    engineRef.current?.faceStation(stationId);
+  }, []);
+
+  const handleOpenContact = useCallback(() => {
+    uiAudio.playModalOpen();
+    setActiveProject(null);
+    setAboutOpen(false);
+    setTerminalOpen(false);
+    setContactOpen(true);
+    setPhase('active');
+  }, []);
+
+  const modalOpen = Boolean(activeProject) || aboutOpen || contactOpen || terminalOpen;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -244,6 +405,7 @@ export function App() {
           <WebGLFallback
             onSelectProject={openProjectBySlug}
             onOpenAbout={() => setAboutOpen(true)}
+            onOpenContact={handleOpenContact}
           />
         ) : (
           <div
@@ -262,37 +424,76 @@ export function App() {
             navMode={navMode}
             nearbyStation={nearbyStation}
             visitedCount={visitedCount}
+            visitedIds={visitedIds}
             totalStations={TOTAL_STATIONS}
             activeProjectId={activeProject?.slug ?? null}
+            trackedStationId={trackedStationId}
+            getRadarState={getRadarState}
             audioEnabled={audioEnabled}
+            audioVolume={audioVolume}
+            ambientEnabled={ambientEnabled}
             toast={toast}
+            unlockBanner={unlockBanner}
             modalOpen={modalOpen}
             onSkipIntro={handleSkipIntro}
             onChangeNav={handleChangeNav}
+            contactOpen={contactOpen}
+            onOpenContact={handleOpenContact}
             onSelectProjectStation={handleSelectStation}
+            onTrackStation={handleTrackStation}
+            onFaceStation={handleFaceStation}
             onInteractNearby={handleInteractNearby}
             onToggleAudio={handleToggleAudio}
+            onChangeVolume={handleChangeVolume}
+            onToggleAmbient={handleToggleAmbient}
             onVirtualInput={handleVirtualInput}
             onJump={handleJump}
+            onOpenTerminal={handleOpenTerminal}
             onDismissToast={() => setToast(null)}
           />
         )}
 
-        {/* Holographic Project Case Study Modal */}
-        <AnimatePresence>
-          {activeProject && (
-            <ProjectTerminalModal
-              project={activeProject}
-              onClose={closeModals}
-              onNavigate={openProjectBySlug}
-            />
-          )}
-        </AnimatePresence>
+        {/* Lazy-loaded interactive modals & terminals */}
+        <Suspense fallback={null}>
+          <AnimatePresence>
+            {activeProject && (
+              <ProjectTerminalModal
+                project={activeProject}
+                onClose={closeModals}
+                onNavigate={openProjectBySlug}
+              />
+            )}
+          </AnimatePresence>
 
-        {/* Holographic About & Experience Exhibition Modal */}
-        <AnimatePresence>
-          {aboutOpen && <AboutHoloModal onClose={closeModals} />}
-        </AnimatePresence>
+          <AnimatePresence>
+            {aboutOpen && (
+              <AboutHoloModal onClose={closeModals} onOpenContact={handleOpenContact} />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {contactOpen && <ContactTerminalModal onClose={closeModals} />}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {terminalOpen && (
+              <HackerTerminal
+                onClose={(silent) => {
+                  if (!silent) uiAudio.playModalClose();
+                  setTerminalOpen(false);
+                }}
+                onOpenProject={(slug) => {
+                  setPhase('active');
+                  openProjectBySlug(slug);
+                }}
+                onOpenAbout={handleOpenAboutFromTerminal}
+                onOpenContact={handleOpenContact}
+                onNavigateMode={handleChangeNav}
+                onTriggerGlitch={handleTriggerGlitch}
+              />
+            )}
+          </AnimatePresence>
+        </Suspense>
       </main>
     </MotionConfig>
   );

@@ -61,7 +61,7 @@
     rgba(0, 0, 0, 0.24) 3px,
     rgba(0, 0, 0, 0.24) 4px
   );
-  opacity: 0.42;
+  opacity: 0.24;
 }
 
 /* Crisp red HUD glow inspired by retro-futuristic arcade UIs */
@@ -143,12 +143,170 @@
   animation: holo-scan-sweep 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Hacker terminal blinking block cursor */
+@keyframes term-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.term-cursor {
+  animation: term-blink 1.05s steps(1, end) infinite;
+}
+
+@keyframes term-scan-sweep {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.45;
+  }
+  88% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translateY(100vh);
+    opacity: 0;
+  }
+}
+
+.term-scan-beam {
+  animation: term-scan-sweep 6.5s linear infinite;
+}
+
+/* Continuous subtle holographic scanning laser along modal panels */
+@keyframes holo-laser-idle {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.45;
+  }
+  55% {
+    opacity: 0.25;
+  }
+  100% {
+    transform: translateY(1150%);
+    opacity: 0;
+  }
+}
+
+.holo-laser-ambient {
+  animation: holo-laser-idle 6.2s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+
+/* Traveling red/cyan/purple border energy streak */
+@keyframes holo-edge-travel {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.holo-border-streak {
+  animation: holo-edge-travel 3.8s linear infinite;
+}
+
+/* Subtle calm holographic surface flicker (never harsh strobing) */
+@keyframes holo-surface-flicker {
+  0%,
+  91%,
+  95%,
+  100% {
+    opacity: 1;
+  }
+  92% {
+    opacity: 0.94;
+  }
+  93.5% {
+    opacity: 0.99;
+  }
+  96.5% {
+    opacity: 0.955;
+  }
+}
+
+.holo-flicker-surface {
+  animation: holo-surface-flicker 7.4s ease-in-out infinite;
+}
+
+/* Rising edge data transmission particles inside holographic panels */
+@keyframes holo-data-rise {
+  0% {
+    transform: translateY(16px);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.85;
+  }
+  82% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateY(-420px);
+    opacity: 0;
+  }
+}
+
+.holo-data-packet {
+  animation: holo-data-rise var(--p-dur, 4.5s) linear var(--p-delay, 0s) infinite;
+}
+
+/* RGB chromatic glitch slice overlay fired during panel close */
+@keyframes holo-glitch-slice {
+  0% {
+    opacity: 0.85;
+    transform: translateX(0);
+    clip-path: inset(12% 0 72% 0);
+  }
+  28% {
+    opacity: 0.95;
+    transform: translateX(-12px);
+    clip-path: inset(38% 0 36% 0);
+  }
+  56% {
+    opacity: 0.9;
+    transform: translateX(14px);
+    clip-path: inset(64% 0 10% 0);
+  }
+  80% {
+    opacity: 0.65;
+    transform: translateX(-8px);
+    clip-path: inset(44% 0 48% 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(0);
+    clip-path: inset(50% 0 50% 0);
+  }
+}
+
+.holo-glitch-overlay {
+  animation: holo-glitch-slice 0.28s steps(2, end) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .crt-scanlines {
     opacity: 0.18;
   }
   .cyber-sweep,
-  .holo-scan-line {
+  .holo-scan-line,
+  .holo-laser-ambient,
+  .holo-border-streak,
+  .holo-flicker-surface,
+  .holo-data-packet,
+  .holo-glitch-overlay,
+  .term-cursor,
+  .term-scan-beam {
     animation: none;
   }
 }

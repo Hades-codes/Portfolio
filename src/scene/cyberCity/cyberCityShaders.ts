@@ -176,6 +176,8 @@ export function createHoloBillboardMaterial(
       uBoost: { value: 1.0 },
       uHover: { value: 0.0 },
       uScan: { value: -0.2 },
+      uVisited: { value: 0.0 },
+      uMaterialize: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -194,58 +196,70 @@ export function createHoloBillboardMaterial(
       uniform float uBoost;
       uniform float uHover;
       uniform float uScan;
+      uniform float uVisited;
+      uniform float uMaterialize;
       varying vec2 vUv;
 
       void main() {
         vec2 uv = vUv;
         float t = uTime + uFlickerOffset;
 
-        // Subtle animated horizontal scan sweep
-        float sweep = smoothstep(0.08, 0.0, abs(fract(uv.y - t * 0.08) - 0.5));
-        float lines = 0.92 + 0.08 * sin(uv.y * 220.0 + t * 2.4);
+        // Subtle animated horizontal scan sweep + fine holographic lines
+        float sweep = smoothstep(0.085, 0.0, abs(fract(uv.y - t * 0.085) - 0.5));
+        float lines = 0.91 + 0.09 * sin(uv.y * 230.0 + t * 2.6);
 
-        // Occasional delicate digital interference band (rare, never continuous strobing)
-        float bandY = fract(t * 0.11);
-        float rareGate = smoothstep(0.92, 0.995, sin(t * 0.65) * sin(t * 1.43));
-        float bandMask = smoothstep(0.06, 0.0, abs(uv.y - bandY)) * rareGate;
-        uv.x += bandMask * sin(uv.y * 90.0 + t * 38.0) * 0.014;
+        // Occasional delicate digital interference band (intensifies on materialization pulse)
+        float bandY = fract(t * 0.13);
+        float rareGate = smoothstep(0.88, 0.99, sin(t * 0.68) * sin(t * 1.49));
+        float bandMask = smoothstep(0.065, 0.0, abs(uv.y - bandY)) * max(rareGate, uMaterialize * 0.85);
+        float sliceTear = step(0.86, sin(uv.y * 38.0 + t * 24.0)) * uMaterialize * 0.032;
+        uv.x += bandMask * sin(uv.y * 92.0 + t * 42.0) * 0.016 + sliceTear;
 
         vec4 tex = texture2D(uMap, uv);
 
-        // Brief chromatic fringe only inside the interference band
-        float rShift = texture2D(uMap, uv + vec2(bandMask * 0.008, 0.0)).r;
-        float bShift = texture2D(uMap, uv - vec2(bandMask * 0.008, 0.0)).b;
-        vec3 baseRgb = mix(tex.rgb, vec3(rShift, tex.g, bShift), bandMask * 0.85);
+        // Brief chromatic fringe (red/cyan split) inside interference band or materialization burst
+        float shift = bandMask * 0.0085 + uMaterialize * 0.014;
+        float rShift = texture2D(uMap, uv + vec2(shift, 0.0)).r;
+        float bShift = texture2D(uMap, uv - vec2(shift, 0.0)).b;
+        vec3 baseRgb = mix(tex.rgb, vec3(rShift, tex.g, bShift), clamp(bandMask * 0.85 + uMaterialize * 0.65, 0.0, 1.0));
 
-        // Calm occasional power dip flicker
-        float microDip = 1.0 - 0.14 * step(0.994, sin(t * 4.7) * sin(t * 1.9));
-        float pulse = 0.95 + 0.05 * sin(t * 2.6);
-        float flicker = (0.95 + 0.05 * sin(t * 14.0) * sin(t * 2.8)) * microDip * pulse;
+        // Organic holographic surface flicker (gentle calm power dips, never strobing)
+        float microDip = 1.0 - 0.16 * step(0.992, sin(t * 4.9) * sin(t * 1.85));
+        float pulse = 0.94 + 0.06 * sin(t * 2.7);
+        float flicker = (0.94 + 0.06 * sin(t * 15.0) * sin(t * 2.9)) * microDip * pulse;
 
-        // Illuminated thin frame edge & corner reticle highlights
+        // Glowing border + traveling edge shimmer in red/cyan/purple harmony
         float minX = min(uv.x, 1.0 - uv.x);
         float minY = min(uv.y, 1.0 - uv.y);
         float edge = max(
-          smoothstep(0.022, 0.0, minX),
-          smoothstep(0.032, 0.0, minY)
+          smoothstep(0.026, 0.0, minX),
+          smoothstep(0.036, 0.0, minY)
         );
-        float cornerMask = step(minX, 0.11) * step(minY, 0.14) * max(
-          smoothstep(0.018, 0.0, minX),
-          smoothstep(0.024, 0.0, minY)
+        float edgeFlow = 0.65 + 0.35 * sin((uv.x + uv.y) * 9.0 - t * 2.4);
+        float cornerMask = step(minX, 0.12) * step(minY, 0.15) * max(
+          smoothstep(0.02, 0.0, minX),
+          smoothstep(0.026, 0.0, minY)
         );
 
-        // Interactive hover/proximity scanning laser beam
-        float laserCore = smoothstep(0.018, 0.0, abs(uv.y - uScan)) * smoothstep(-0.02, 0.06, uScan) * smoothstep(1.06, 0.98, uScan);
-        float laserTrail = smoothstep(0.14, 0.0, uScan - uv.y) * step(uv.y, uScan) * smoothstep(-0.02, 0.06, uScan) * smoothstep(1.06, 0.98, uScan);
+        vec3 cyberCyan = vec3(0.133, 0.827, 0.933);
+        vec3 cyberPurple = vec3(0.659, 0.333, 0.969);
+        vec3 borderTint = mix(uAccent, mix(cyberCyan, cyberPurple, 0.5 + 0.5 * sin(t * 1.2 + uv.x * 2.0)), 0.25 + uVisited * 0.25);
 
-        vec3 col = baseRgb * uTint * lines * flicker * (1.0 + sweep * 0.22 + bandMask * 0.25) * uBoost;
-        col += uAccent * edge * (0.28 + uHover * 0.72);
-        col += uAccent * cornerMask * (0.25 + uHover * 1.05);
-        col += uAccent * (laserCore * 1.25 + laserTrail * 0.28) * (0.35 + uHover * 0.65);
+        // Dual scanning lasers: active proximity laser + softer ambient idle pass
+        float idleScanY = fract(t * 0.16);
+        float idleLaser = smoothstep(0.012, 0.0, abs(uv.y - idleScanY)) * 0.36;
+        float laserCore = smoothstep(0.02, 0.0, abs(uv.y - uScan)) * smoothstep(-0.02, 0.06, uScan) * smoothstep(1.06, 0.98, uScan);
+        float laserTrail = smoothstep(0.16, 0.0, uScan - uv.y) * step(uv.y, uScan) * smoothstep(-0.02, 0.06, uScan) * smoothstep(1.06, 0.98, uScan);
 
-        float alpha = tex.a * (uOpacity - 0.04 * (1.0 - uHover));
+        vec3 col = baseRgb * uTint * lines * flicker * (1.0 + sweep * 0.24 + bandMask * 0.32 + uMaterialize * 0.45) * uBoost;
+        col += borderTint * edge * edgeFlow * (0.34 + uHover * 0.82 + uMaterialize * 0.7);
+        col += uAccent * cornerMask * (0.32 + uHover * 1.15);
+        col += mix(uAccent, cyberCyan, 0.35) * (laserCore * 1.45 + laserTrail * 0.34) * (0.4 + uHover * 0.6);
+        col += cyberCyan * idleLaser * (0.28 + uHover * 0.22);
+
+        float alpha = tex.a * (uOpacity - 0.04 * (1.0 - uHover)) + edge * 0.06 * uHover;
         if (alpha < 0.02) discard;
-        gl_FragColor = vec4(col, alpha);
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
       }
     `,
     transparent: true,

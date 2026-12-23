@@ -36,6 +36,10 @@ import {
   type AmbientAtmosphereHandle,
 } from './particles/ambientAtmosphere';
 import {
+  createIntroMotes,
+  type IntroMotesHandle,
+} from './particles/introMotes';
+import {
   AMBIENT_SPARK_POINTS,
   createVolumetricAtmosphere,
   type VolumetricAtmosphereHandle,
@@ -44,6 +48,10 @@ import {
   createCinematicCameraController,
   type CinematicCameraController,
 } from './camera/cinematicCamera';
+import {
+  createWaypointGuide,
+  type WaypointGuideHandle,
+} from './environment/waypointGuide';
 import {
   createHeroCenterBillboardTexture,
   createKeycapTexture,
@@ -77,12 +85,16 @@ export interface CyberCityCallbacks {
   onNearbyStation: (station: StationMeta | null) => void;
   onSelectStation: (station: StationMeta) => void;
   onTutorialComplete: () => void;
+  onTrackedStationChange?: (stationId: string | null) => void;
   onContextLost: () => void;
   onContextRestored: () => void;
 }
 
+export type QualityTier = 'low' | 'medium' | 'high';
+
 export interface CyberCityStats {
   isSoftwareGl: boolean;
+  qualityTier: QualityTier;
   stations: number;
   drawCalls: number;
   triangles: number;
@@ -109,6 +121,20 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
+function detectQualityTier(isSoftwareGl: boolean): QualityTier {
+  if (isSoftwareGl) return 'low';
+  if (typeof window === 'undefined') return 'high';
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const cores = navigator.hardwareConcurrency ?? 4;
+  const mem = nav.deviceMemory ?? 4;
+  const isCoarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const narrow = window.innerWidth < 820;
+
+  if (mem <= 2 || cores <= 2) return 'low';
+  if (isCoarse || narrow || cores <= 4 || mem <= 4) return 'medium';
+  return 'high';
+}
+
 export class CyberCityEngine {
   private container: HTMLElement;
   private callbacks: CyberCityCallbacks;
@@ -125,15 +151,22 @@ export class CyberCityEngine {
   private skyPortal: SkyPortalHandle;
   private plazaSonar: PlazaSonarHandle;
   private skyFlashLight: THREE.PointLight | null = null;
+  private portalLight: THREE.PointLight | null = null;
+  private portalLightColor = new THREE.Color('#22D3EE');
+  private waypointGuide: WaypointGuideHandle;
+  private trackedStationId: string | null = null;
   private flashTimer = 6.5;
   private flashStrength = 0;
   private camShake = 0;
   private isSprinting = false;
   private glitchIntensity = 0;
+  private ambientGlitchTimer = 16.0;
   private trailCooldown = 0;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private isSoftwareGl: boolean;
+  private qualityTier: QualityTier;
+  private bloomDiv = 2;
   private reducedMotion: boolean;
   private reflector: Reflector;
   private reflectorMat: THREE.ShaderMaterial;
@@ -145,7 +178,12 @@ export class CyberCityEngine {
   private floatingBillboards: Array<{ mesh: THREE.Mesh; baseY: number; phase: number; speed: number }> = [];
   private tutorialGroup: THREE.Group;
   private ambientAtmosphere: AmbientAtmosphereHandle;
+  private introMotes: IntroMotesHandle;
   private volumetricAtmosphere: VolumetricAtmosphereHandle;
+  private hemiLight!: THREE.HemisphereLight;
+  private introRimCyan!: THREE.PointLight;
+  private introRimCrimson!: THREE.PointLight;
+  private introRevealPulseFired = false;
   private ambientNeonLights: THREE.PointLight[] = [];
   private baseLightIntensities: number[] = [];
   private stationActiveLevels: number[] = [0, 0, 0, 0, 0, 0];
@@ -162,6 +200,12 @@ export class CyberCityEngine {
   private camYaw = 0; // 0 = camera sits at +Z looking toward -Z
   private camPitch = 0.22;
   private camDist = 8.4;
+  private targetCamYaw = 0;
+  private targetCamPitch = 0.22;
+  private targetCamDist = 8.4;
+  private orbitVelYaw = 0;
+  private orbitVelPitch = 0;
+  private lastDragTimeMs = 0;
   private targetCamPos = new THREE.Vector3(0, 3.1, 18.8);
   private targetLookAt = new THREE.Vector3(0, 2.0, 2.0);
   private curLookAt = new THREE.Vector3(0, 1.8, 4.0);
@@ -225,20 +269,23 @@ export class CyberCityEngine {
     this.container = container;
     this.callbacks = callbacks;
     this.isSoftwareGl = detectSoftwareWebGL();
+    this.qualityTier = detectQualityTier(this.isSoftwareGl);
+    this.bloomDiv = this.qualityTier === 'medium' ? 3 : 2;
     this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     callbacks.onLoadProgress(12);
 
-    // 1. Renderer setup with modern ACES filmic pipeline
+    // 1. Renderer setup with modern ACES filmic pipeline & adaptive pixel ratio
+    const maxDpr = this.qualityTier === 'low' ? 1 : this.qualityTier === 'medium' ? 1.25 : 1.75;
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
+      antialias: this.qualityTier !== 'low',
+      powerPreference: this.qualityTier === 'low' ? 'low-power' : 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    this.renderer.shadowMap.enabled = this.qualityTier !== 'low';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -253,16 +300,22 @@ export class CyberCityEngine {
 
     const w = Math.max(1, container.clientWidth || window.innerWidth);
     const h = Math.max(1, container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(54, w / h, 0.15, 160);
-    this.camera.position.set(0, 2.55, 17.6);
-    this.camera.lookAt(0, 1.35, 10.6);
+    this.camera = new THREE.PerspectiveCamera(36, w / h, 0.12, 160);
+    this.camera.position.set(this.playerPos.x, 1.28, this.playerPos.z + 1.72);
+    this.camera.lookAt(this.playerPos.x, 1.24, this.playerPos.z + 0.18);
+    this.curLookAt.set(this.playerPos.x, 1.24, this.playerPos.z + 0.18);
+    this.targetCamPos.copy(this.camera.position);
+    this.targetLookAt.copy(this.curLookAt);
+    this.targetFov = 36.0;
     this.renderer.setSize(w, h);
 
-    // 3. Procedural Studio IBL (RoomEnvironment)
+    // 3. Procedural Studio IBL (RoomEnvironment — disposed immediately after baking PMREM)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    const roomEnv = new RoomEnvironment();
+    const envTarget = pmrem.fromScene(roomEnv, 0.04);
     this.scene.environment = envTarget.texture;
     this.extraDisposables.push(envTarget);
+    roomEnv.dispose();
     pmrem.dispose();
 
     callbacks.onLoadProgress(30);
@@ -271,7 +324,7 @@ export class CyberCityEngine {
     this.setupLighting();
 
     // 5. Wet obsidian mirror floor (Reflector + custom rippled GLSL shader)
-    const reflRes = this.isSoftwareGl ? 256 : w < 768 ? 512 : 1024;
+    const reflRes = this.qualityTier === 'low' ? 256 : this.qualityTier === 'medium' ? 512 : 1024;
     const floorGeo = new THREE.PlaneGeometry(140, 140);
     this.reflector = new Reflector(floorGeo, {
       clipBias: 0.003,
@@ -295,9 +348,12 @@ export class CyberCityEngine {
     this.buildCyberCitySkyline();
     this.buildHolographicBillboards();
 
-    // 6b. GPU atmospheric particles & soft red/cyan volumetric illumination washes
-    this.ambientAtmosphere = createAmbientAtmosphere(this.isSoftwareGl);
+    // 6b. GPU atmospheric particles, foreground intro motes & soft volumetric washes
+    this.ambientAtmosphere = createAmbientAtmosphere(this.qualityTier !== 'high');
     this.scene.add(this.ambientAtmosphere.object);
+
+    this.introMotes = createIntroMotes(this.qualityTier !== 'high');
+    this.scene.add(this.introMotes.object);
 
     this.volumetricAtmosphere = createVolumetricAtmosphere();
     this.scene.add(this.volumetricAtmosphere.group);
@@ -322,6 +378,7 @@ export class CyberCityEngine {
     this.avatar.group.position.copy(this.playerPos);
     this.avatar.group.rotation.y = this.avatarDisplayYaw;
     this.avatar.setExpression('intro');
+    this.avatar.setIntroWake(0.08);
     this.scene.add(this.avatar.group);
 
     // 9. Floating red 3D tutorial keycaps (W/A/S/D/SPACE) mirrored in floor during intro
@@ -329,7 +386,7 @@ export class CyberCityEngine {
     this.scene.add(this.tutorialGroup);
 
     // 9b. Special Effects: Falling neon rain, skyline hover-traffic, volumetric searchlights & shockwave pool
-    this.cyberRain = createCyberRain(this.isSoftwareGl);
+    this.cyberRain = createCyberRain(this.qualityTier !== 'high');
     this.scene.add(this.cyberRain.object);
 
     this.skyTraffic = createSkyTraffic();
@@ -358,17 +415,25 @@ export class CyberCityEngine {
     this.skyFlashLight.position.set(0, 38, -32);
     this.scene.add(this.skyFlashLight);
 
+    // Single shared dynamic proximity light that glides & tints to the active portal
+    this.portalLight = new THREE.PointLight(0x22d3ee, 0, 18, 1.5);
+    this.portalLight.position.set(0, 3.4, 0);
+    this.scene.add(this.portalLight);
+
+    this.waypointGuide = createWaypointGuide();
+    this.scene.add(this.waypointGuide.group);
+
     callbacks.onLoadProgress(88);
 
-    // 10. Optional GPU UnrealBloomPass + CyberPostShader (corner RGB split, vignette, glitch burst)
-    if (!this.isSoftwareGl) {
+    // 10. Optional GPU UnrealBloomPass + CyberPostShader (skipped on low-tier / software GL)
+    if (this.qualityTier !== 'low') {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(Math.floor(w / 2), Math.floor(h / 2)),
-        0.38,
-        0.46,
-        0.58,
+        new THREE.Vector2(Math.floor(w / this.bloomDiv), Math.floor(h / this.bloomDiv)),
+        0.46, // crisp emissive halo
+        0.42, // tight radius so text & panels stay sharp
+        0.66, // selective threshold targeting neons, eyes, portals & sparks
       );
       this.composer.addPass(this.bloomPass);
       this.postPass = new ShaderPass(CyberPostShader);
@@ -414,8 +479,17 @@ export class CyberCityEngine {
 
   private setupLighting() {
     // Cool violet/indigo sky fill + deep crimson ground bounce
-    const hemi = new THREE.HemisphereLight(0x8892ff, 0x26081a, 0.85);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(0x8892ff, 0x26081a, 0.85);
+    this.scene.add(this.hemiLight);
+
+    // Subtle grazing intro rim duo that sculpts the dark silhouette during the opening close-up
+    this.introRimCyan = new THREE.PointLight(0x22d3ee, 4.6, 8.5, 1.8);
+    this.introRimCyan.position.set(this.playerPos.x - 1.55, 1.75, this.playerPos.z - 0.55);
+    this.scene.add(this.introRimCyan);
+
+    this.introRimCrimson = new THREE.PointLight(0xff0033, 5.2, 8.5, 1.8);
+    this.introRimCrimson.position.set(this.playerPos.x + 1.55, 1.55, this.playerPos.z + 0.45);
+    this.scene.add(this.introRimCrimson);
 
     // Key directional rim light behind city skyline
     const keyDir = new THREE.DirectionalLight(0xa5b4fc, 1.35);
@@ -715,13 +789,19 @@ export class CyberCityEngine {
     this.glitchIntensity = Math.max(this.glitchIntensity, strength);
   }
 
+  public startIntro() {
+    if (this.phase !== 'intro') return;
+    this.cinematicCam.startIntro();
+  }
+
   public skipIntro() {
     if (this.phase === 'active') return;
     this.phase = 'active';
     this.avatar.setExpression('explore');
-    this.triggerGlitch(0.85);
-    this.camShake = Math.max(this.camShake, 0.35);
-    this.fxPool.spawnShockwave(this.playerPos.x, this.playerPos.z, '#FF0033', 7.2, 0.85);
+    this.avatar.setIntroWake(1.0);
+    this.triggerGlitch(0.75);
+    this.camShake = Math.max(this.camShake, 0.14);
+    this.fxPool.spawnShockwave(this.playerPos.x, this.playerPos.z, '#FF0033', 7.6, 0.85);
     this.fxPool.spawnSparks(this.playerPos.x, 0.9, this.playerPos.z, '#22D3EE', 16);
     this.callbacks.onTutorialComplete();
   }
@@ -730,11 +810,17 @@ export class CyberCityEngine {
     if (this.phase === 'intro') {
       this.skipIntro();
     }
+    const prevMode = this.navMode;
     this.navMode = mode;
+    this.orbitVelYaw = 0;
+    this.orbitVelPitch = 0;
     this.triggerGlitch(0.35);
     if (mode === 'explore') {
-      this.camPitch = 0.22;
-      this.camDist = 8.4;
+      this.targetCamPitch = 0.22;
+      this.targetCamDist = 8.4;
+      if (prevMode !== 'explore') {
+        this.cinematicCam.startReturnTransition();
+      }
     } else if (mode === 'about') {
       const aboutSt = this.stations.find((s) => s.meta.kind === 'about');
       if (aboutSt) {
@@ -762,7 +848,10 @@ export class CyberCityEngine {
       st.meta.position.z - this.playerPos.z,
     );
     this.avatarDisplayYaw = this.playerYaw;
-    this.camYaw = st.meta.facingAngle;
+    this.targetCamYaw = this.wrapAngleNear(st.meta.facingAngle, this.camYaw);
+    this.orbitVelYaw = 0;
+    this.orbitVelPitch = 0;
+    this.cinematicCam.startReturnTransition();
 
     this.triggerGlitch(0.45);
     this.fxPool.spawnShockwave(this.playerPos.x, this.playerPos.z, st.meta.accentHex, 4.6, 0.72);
@@ -778,6 +867,9 @@ export class CyberCityEngine {
   public enterFocusForStation(stationId: string) {
     const st = this.stations.find((s) => s.meta.id === stationId);
     if (!st) return;
+    st.triggerActivation();
+    this.fxPool.spawnSparks(st.meta.position.x, 3.6, st.meta.position.z, st.meta.accentHex, 14);
+    this.fxPool.spawnShockwave(st.meta.position.x, st.meta.position.z, st.meta.accentHex, 5.4, 0.72);
     this.cinematicCam.enterProjectFocus(
       st.meta.position,
       st.meta.facingAngle,
@@ -795,10 +887,12 @@ export class CyberCityEngine {
   public exitFocus() {
     const snap = this.cinematicCam.exitProjectFocus();
     if (snap) {
-      this.camYaw = snap.camYaw;
-      this.camPitch = snap.camPitch;
-      this.camDist = snap.camDist;
+      this.targetCamYaw = this.wrapAngleNear(snap.camYaw, this.camYaw);
+      this.targetCamPitch = THREE.MathUtils.clamp(snap.camPitch, 0.08, 0.62);
+      this.targetCamDist = THREE.MathUtils.clamp(snap.camDist, 5.2, 16.0);
     }
+    this.orbitVelYaw = 0;
+    this.orbitVelPitch = 0;
     this.triggerGlitch(0.32);
   }
 
@@ -824,6 +918,8 @@ export class CyberCityEngine {
   public setModalOpen(open: boolean) {
     this.modalOpen = open;
     if (open) {
+      this.orbitVelYaw = 0;
+      this.orbitVelPitch = 0;
       this.keys.clear();
       this.virtualInput.forward = false;
       this.virtualInput.backward = false;
@@ -855,9 +951,55 @@ export class CyberCityEngine {
     return true;
   }
 
+  public getRadarState() {
+    return {
+      x: this.playerPos.x,
+      z: this.playerPos.z,
+      playerYaw: this.avatarDisplayYaw,
+      camYaw: this.camYaw,
+      nearbyId: this.activeNearbyId,
+    };
+  }
+
+  public setTrackedStation(stationId: string | null) {
+    this.trackedStationId = stationId;
+    if (stationId) {
+      if (this.phase === 'intro') this.skipIntro();
+      const st = this.stations.find((s) => s.meta.id === stationId);
+      if (st) {
+        this.fxPool.spawnShockwave(st.meta.position.x, st.meta.position.z, st.meta.accentHex, 4.8, 0.72);
+      }
+    }
+  }
+
+  private wrapAngleNear(target: number, current: number): number {
+    let delta = target - current;
+    while (delta > Math.PI) delta -= Math.PI * 2;
+    while (delta < -Math.PI) delta += Math.PI * 2;
+    return current + delta;
+  }
+
+  /** Smoothly orbits the camera toward a station without teleporting the player. */
+  public faceStation(stationId: string) {
+    const st = this.stations.find((s) => s.meta.id === stationId);
+    if (!st) return;
+    if (this.phase === 'intro') this.skipIntro();
+    if (this.cinematicCam.state.focusStationActive) this.exitFocus();
+    const desiredYaw = Math.atan2(
+      this.playerPos.x - st.meta.position.x,
+      this.playerPos.z - st.meta.position.z,
+    );
+    this.targetCamYaw = this.wrapAngleNear(desiredYaw, this.camYaw);
+    this.targetCamPitch = THREE.MathUtils.clamp(this.targetCamPitch, 0.14, 0.34);
+    this.orbitVelYaw = 0;
+    this.orbitVelPitch = 0;
+    this.cinematicCam.startReturnTransition();
+  }
+
   public getStats(): CyberCityStats {
     return {
       isSoftwareGl: this.isSoftwareGl,
+      qualityTier: this.qualityTier,
       stations: this.stations.length,
       drawCalls: this.renderer.info.render.calls,
       triangles: this.renderer.info.render.triangles,
@@ -877,7 +1019,7 @@ export class CyberCityEngine {
       this.composer.setSize(w, h);
     }
     if (this.bloomPass) {
-      this.bloomPass.setSize(Math.floor(w / 2), Math.floor(h / 2));
+      this.bloomPass.setSize(Math.floor(w / this.bloomDiv), Math.floor(h / this.bloomDiv));
     }
   }
 
@@ -933,6 +1075,9 @@ export class CyberCityEngine {
     this.dragMoved = false;
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
+    this.lastDragTimeMs = performance.now();
+    this.orbitVelYaw = 0;
+    this.orbitVelPitch = 0;
   }
 
   private onPointerMove(e: PointerEvent) {
@@ -973,10 +1118,47 @@ export class CyberCityEngine {
 
     const dx = e.clientX - this.lastPointerX;
     const dy = e.clientY - this.lastPointerY;
-    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) this.dragMoved = true;
+    const nowMs = performance.now();
+    const segDt = Math.max(0.008, Math.min(0.08, (nowMs - this.lastDragTimeMs) / 1000));
+    this.lastDragTimeMs = nowMs;
 
-    this.camYaw -= dx * 0.0052;
-    this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.0038, 0.06, 0.62);
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      if (!this.dragMoved) {
+        this.dragMoved = true;
+        this.cinematicCam.cancelReturn();
+        // Smoothly release project focus into manual orbit from the current viewpoint
+        if (this.cinematicCam.state.focusStationActive) {
+          const rx = this.camera.position.x - this.playerPos.x;
+          const ry = this.camera.position.y - (this.playerPos.y + 1.55);
+          const rz = this.camera.position.z - this.playerPos.z;
+          const dist = Math.hypot(rx, ry, rz);
+          const horiz = Math.max(0.001, Math.hypot(rx, rz));
+          this.camYaw = Math.atan2(rx, rz);
+          this.camPitch = THREE.MathUtils.clamp(Math.atan2(ry, horiz), 0.08, 0.62);
+          this.camDist = THREE.MathUtils.clamp(dist, 5.2, 16.0);
+          this.targetCamYaw = this.camYaw;
+          this.targetCamPitch = this.camPitch;
+          this.targetCamDist = this.camDist;
+          this.cinematicCam.releaseFocusWithoutRestore();
+        }
+      }
+    }
+
+    const dYaw = -dx * 0.0048;
+    const dPitch = dy * 0.0034;
+    this.targetCamYaw += dYaw;
+    this.targetCamPitch = THREE.MathUtils.clamp(this.targetCamPitch + dPitch, 0.08, 0.62);
+
+    if (!this.reducedMotion) {
+      const instVelYaw = THREE.MathUtils.clamp(dYaw / segDt, -4.2, 4.2);
+      const instVelPitch = THREE.MathUtils.clamp(dPitch / segDt, -2.4, 2.4);
+      this.orbitVelYaw = THREE.MathUtils.lerp(this.orbitVelYaw, instVelYaw, 0.55);
+      this.orbitVelPitch = THREE.MathUtils.lerp(this.orbitVelPitch, instVelPitch, 0.55);
+    } else {
+      this.orbitVelYaw = 0;
+      this.orbitVelPitch = 0;
+    }
+
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
   }
@@ -1013,7 +1195,12 @@ export class CyberCityEngine {
 
   private onWheel(e: WheelEvent) {
     if (this.modalOpen || this.phase === 'intro') return;
-    this.camDist = THREE.MathUtils.clamp(this.camDist + e.deltaY * 0.006, 5.2, 16.5);
+    this.cinematicCam.cancelReturn();
+    const delta = THREE.MathUtils.clamp(e.deltaY, -180, 180) * 0.0065;
+    this.targetCamDist = THREE.MathUtils.clamp(this.targetCamDist + delta, 5.2, 16.0);
+    if (this.reducedMotion) {
+      this.camDist = this.targetCamDist;
+    }
   }
 
   private onVisibilityChange() {
@@ -1063,6 +1250,13 @@ export class CyberCityEngine {
       } else {
         this.timeoutId = window.setTimeout(() => this.tick(), 80);
       }
+    } else if (this.modalOpen) {
+      // Ease GPU load behind open full-screen modals while keeping the world softly alive
+      this.timeoutId = window.setTimeout(() => {
+        if (!this.disposed && !this.paused) {
+          this.frameId = requestAnimationFrame(() => this.tick());
+        }
+      }, 48);
     } else {
       this.frameId = requestAnimationFrame(() => this.tick());
     }
@@ -1136,20 +1330,24 @@ export class CyberCityEngine {
       }
     }
 
-    // Vertical jump & gravity
+    // Vertical jump & gravity (consistent takeoff ripple for keyboard & touch controls)
     if (this.virtualInput.jump && !this.airborne) {
       this.playerVelY = 8.4;
       this.airborne = true;
+      this.fxPool.spawnShockwave(this.playerPos.x, this.playerPos.z, '#22D3EE', 2.8, 0.52);
     }
     if (this.airborne) {
       this.playerVelY -= 22.0 * dt;
       this.playerPos.y += this.playerVelY * dt;
       if (this.playerPos.y <= 0) {
+        const impactVel = Math.abs(this.playerVelY);
+        const landingImpact = THREE.MathUtils.clamp(impactVel / 10.5, 0.45, 1.0);
         this.playerPos.y = 0;
         this.playerVelY = 0;
         this.airborne = false;
-        this.landingSquash = 1.0;
-        this.camShake = Math.max(this.camShake, 0.22);
+        this.landingSquash = landingImpact;
+        this.avatar.triggerLanding(landingImpact);
+        this.camShake = Math.max(this.camShake, 0.14 * landingImpact);
         this.fxPool.spawnShockwave(this.playerPos.x, this.playerPos.z, '#FF0033', 3.4, 0.56);
         this.fxPool.spawnSparks(this.playerPos.x, 0.25, this.playerPos.z, '#FF2952', 8);
       }
@@ -1157,15 +1355,18 @@ export class CyberCityEngine {
       this.landingSquash = THREE.MathUtils.damp(this.landingSquash, 0, 10, dt);
     }
 
-    // Smooth angle damping
+    // Smooth angle damping + angular velocity for natural turn banking
     let deltaYaw = this.playerYaw - this.avatarDisplayYaw;
     while (deltaYaw > Math.PI) deltaYaw -= Math.PI * 2;
     while (deltaYaw < -Math.PI) deltaYaw += Math.PI * 2;
-    this.avatarDisplayYaw += deltaYaw * (1 - Math.exp(-12 * dt));
+    const yawStep = deltaYaw * (1 - Math.exp(-12 * dt));
+    this.avatarDisplayYaw += yawStep;
+    const turnRate = dt > 0.0001 ? yawStep / dt : 0;
 
-    const horizSpeed = fwd !== 0 || side !== 0 ? 6.5 : 0;
+    const isMoving = fwd !== 0 || side !== 0;
     this.isSprinting =
-      horizSpeed > 0 && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+      isMoving && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const horizSpeed = isMoving ? (this.isSprinting ? 10.95 : 7.4) : 0;
     const targetMoveFactor = horizSpeed > 0 ? (this.isSprinting ? 1.0 : 0.72) : 0.0;
     this.playerMoveFactor = THREE.MathUtils.damp(this.playerMoveFactor, targetMoveFactor, 6.5, dt);
     if (horizSpeed > 0 && !this.reducedMotion) {
@@ -1218,6 +1419,7 @@ export class CyberCityEngine {
       speed: horizSpeed,
       moveForward: this.lastMoveFwd,
       moveLateral: this.lastMoveLat,
+      turnRate,
       isSprinting: this.isSprinting,
       airborne: this.airborne,
       velY: this.playerVelY,
@@ -1232,7 +1434,7 @@ export class CyberCityEngine {
     let desiredDof = 0.1;
 
     if (this.phase === 'intro') {
-      // Multi-stage cinematic intro: close-up glowing eyes -> pull-back -> full city reveal
+      // 4-beat cinematic cyberpunk opening: eye wake close-up -> arc pullback -> city unveil
       this.targetFov = this.cinematicCam.computeIntroShot(
         this.playerPos,
         this.parallaxX,
@@ -1243,6 +1445,7 @@ export class CyberCityEngine {
         this.targetLookAt,
       );
       desiredDof = this.cinematicCam.state.targetDof;
+      this.avatar.setIntroWake(this.cinematicCam.state.introWake);
       this.avatar.group.position.copy(this.playerPos);
       this.avatar.group.rotation.y = 0;
       this.avatar.update({
@@ -1255,10 +1458,22 @@ export class CyberCityEngine {
         airborne: false,
         velY: 0,
         landingSquash: 0,
-        lookX: this.parallaxX * 0.85,
-        lookY: -this.parallaxY * 0.65,
+        lookX: this.parallaxX * 0.72,
+        lookY: -this.parallaxY * 0.55,
         reducedMotion: this.reducedMotion,
       });
+
+      // Fire a subtle horizon-awakening floor ripple once as the city pulls into view
+      if (
+        !this.introRevealPulseFired &&
+        !this.reducedMotion &&
+        this.cinematicCam.state.introElapsed >= 3.35
+      ) {
+        this.introRevealPulseFired = true;
+        this.fxPool.spawnShockwave(this.playerPos.x, this.playerPos.z, '#22D3EE', 11.0, 0.75);
+        this.fxPool.spawnSparks(this.playerPos.x, 0.55, this.playerPos.z, '#FF0033', 14);
+        this.triggerGlitch(0.28);
+      }
     } else if (this.cinematicCam.state.focusStationActive) {
       // Smooth zoomed cinematic focus shot on the selected holographic project display
       this.targetCamPos.copy(this.cinematicCam.state.focusPos);
@@ -1273,22 +1488,51 @@ export class CyberCityEngine {
       this.targetCamPos.set(st.meta.position.x * 0.55 + sway, 4.9, 6.2);
       this.targetLookAt.set(st.meta.position.x * 0.65, 2.8, -9.8);
       this.targetFov = 54.0;
-      desiredDof = 0.16;
+      desiredDof = 0.12;
     } else if (this.navMode === 'about') {
       const aboutSt = this.stations.find((s) => s.meta.kind === 'about');
       if (aboutSt) {
         const nx = Math.sin(aboutSt.meta.facingAngle);
         const nz = Math.cos(aboutSt.meta.facingAngle);
+        const pScale = this.reducedMotion ? 0 : 1;
         this.targetCamPos.set(
-          aboutSt.meta.position.x + nx * 7.8 + this.parallaxX * 0.35,
-          3.55 - this.parallaxY * 0.22,
+          aboutSt.meta.position.x + nx * 7.8 + this.parallaxX * 0.22 * pScale,
+          3.55 - this.parallaxY * 0.12 * pScale,
           aboutSt.meta.position.z + nz * 7.8,
         );
         this.targetLookAt.set(aboutSt.meta.position.x, 3.05, aboutSt.meta.position.z);
         this.targetFov = 50.5;
-        desiredDof = 0.26;
+        desiredDof = 0.22;
       }
     } else {
+      // Comfort-tuned orbit inertia: gentle post-release momentum with fast decay
+      if (!this.isDragging) {
+        if (this.reducedMotion || this.modalOpen) {
+          this.orbitVelYaw = 0;
+          this.orbitVelPitch = 0;
+        } else if (Math.abs(this.orbitVelYaw) > 0.002 || Math.abs(this.orbitVelPitch) > 0.002) {
+          this.targetCamYaw += this.orbitVelYaw * dt;
+          this.targetCamPitch = THREE.MathUtils.clamp(
+            this.targetCamPitch + this.orbitVelPitch * dt,
+            0.08,
+            0.62,
+          );
+          const decay = Math.exp(-8.5 * dt);
+          this.orbitVelYaw *= decay;
+          this.orbitVelPitch *= decay;
+        } else {
+          this.orbitVelYaw = 0;
+          this.orbitVelPitch = 0;
+        }
+      }
+
+      // Smoothly damp orbit angles & zoom distance
+      const orbitDamp = this.reducedMotion ? 24 : 10.5;
+      const zoomDamp = this.reducedMotion ? 24 : 8.2;
+      this.camYaw = THREE.MathUtils.damp(this.camYaw, this.targetCamYaw, orbitDamp, dt);
+      this.camPitch = THREE.MathUtils.damp(this.camPitch, this.targetCamPitch, orbitDamp, dt);
+      this.camDist = THREE.MathUtils.damp(this.camDist, this.targetCamDist, zoomDamp, dt);
+
       // Third-person chase/orbit camera with smooth movement inertia
       const anchor = this.cinematicCam.updateFollowAnchor(
         this.playerPos,
@@ -1300,25 +1544,48 @@ export class CyberCityEngine {
       );
       const horiz = Math.cos(this.camPitch) * this.camDist;
       const vert = Math.sin(this.camPitch) * this.camDist + 1.55;
-      const px = anchor.x + Math.sin(this.camYaw) * horiz + this.parallaxX * 0.35;
-      const pz = anchor.z + Math.cos(this.camYaw) * horiz;
-      this.targetCamPos.set(px, anchor.y + vert - this.parallaxY * 0.2, pz);
-      this.targetLookAt.set(anchor.x, anchor.y + 1.75, anchor.z - 2.2);
-      this.targetFov = this.isSprinting && !this.reducedMotion ? 58.5 : 54.0;
-      desiredDof = 0.08;
+      const pxShift = this.reducedMotion ? 0 : THREE.MathUtils.clamp(this.parallaxX * 0.26, -0.26, 0.26);
+      const pyShift = this.reducedMotion ? 0 : THREE.MathUtils.clamp(this.parallaxY * 0.13, -0.13, 0.13);
+      const sinYaw = Math.sin(this.camYaw);
+      const cosYaw = Math.cos(this.camYaw);
+      const px = anchor.x + sinYaw * horiz + pxShift;
+      const pz = anchor.z + cosYaw * horiz;
+      this.targetCamPos.set(px, anchor.y + vert - pyShift, pz);
+
+      // Camera-relative lookAt keeps character hero-centered at all 360° orbit angles
+      const forwardLead = THREE.MathUtils.clamp((this.camDist - 5.2) / 5.5, 0, 1) * 0.9;
+      this.targetLookAt.set(
+        anchor.x - sinYaw * forwardLead,
+        anchor.y + 1.58,
+        anchor.z - cosYaw * forwardLead,
+      );
+      this.targetFov = this.isSprinting && !this.reducedMotion ? 57.2 : 54.0;
+      desiredDof = 0.06;
     }
 
-    const dampK = this.reducedMotion ? 20 : this.cinematicCam.state.focusStationActive ? 4.2 : 5.2;
+    const baseDampK = this.reducedMotion
+      ? 20
+      : this.phase === 'intro'
+        ? this.cinematicCam.state.introElapsed < 1.5
+          ? 7.2
+          : 4.8
+        : this.cinematicCam.state.focusStationActive
+          ? 4.2
+          : 5.4;
+    const dampK = this.reducedMotion
+      ? baseDampK
+      : this.cinematicCam.advanceReturnDamp(baseDampK, dt);
+
     this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.targetCamPos.x, dampK, dt);
     this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.targetCamPos.y, dampK, dt);
     this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.targetCamPos.z, dampK, dt);
 
-    this.curLookAt.x = THREE.MathUtils.damp(this.curLookAt.x, this.targetLookAt.x, dampK + 1.5, dt);
-    this.curLookAt.y = THREE.MathUtils.damp(this.curLookAt.y, this.targetLookAt.y, dampK + 1.5, dt);
-    this.curLookAt.z = THREE.MathUtils.damp(this.curLookAt.z, this.targetLookAt.z, dampK + 1.5, dt);
+    this.curLookAt.x = THREE.MathUtils.damp(this.curLookAt.x, this.targetLookAt.x, dampK + 1.6, dt);
+    this.curLookAt.y = THREE.MathUtils.damp(this.curLookAt.y, this.targetLookAt.y, dampK + 1.6, dt);
+    this.curLookAt.z = THREE.MathUtils.damp(this.curLookAt.z, this.targetLookAt.z, dampK + 1.6, dt);
 
     if (Math.abs(this.camera.fov - this.targetFov) > 0.05) {
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, this.targetFov, 5.5, dt);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, this.targetFov, 4.8, dt);
       this.camera.updateProjectionMatrix();
     }
 
@@ -1326,11 +1593,12 @@ export class CyberCityEngine {
       this.postPass.uniforms.uDof.value = this.cinematicCam.dampDof(desiredDof, dt, this.reducedMotion);
     }
 
-    // Subtle damped impact camera shake on landings & intro reveal
+    // Subtle capped impact camera shake on landings & intro reveal (zero roll/horizon tilt)
     if (this.camShake > 0.004 && !this.reducedMotion) {
-      this.camera.position.x += (Math.random() - 0.5) * this.camShake;
-      this.camera.position.y += (Math.random() - 0.5) * this.camShake * 0.7;
-      this.camShake = THREE.MathUtils.damp(this.camShake, 0, 12, dt);
+      const clampedShake = Math.min(this.camShake, 0.15);
+      this.camera.position.x += (Math.random() - 0.5) * clampedShake;
+      this.camera.position.y += (Math.random() - 0.5) * clampedShake * 0.65;
+      this.camShake = THREE.MathUtils.damp(this.camShake, 0, 14, dt);
     } else {
       this.camShake = 0;
     }
@@ -1353,12 +1621,63 @@ export class CyberCityEngine {
       }
     }
 
+    const trackedStation = this.trackedStationId
+      ? this.stations.find((s) => s.meta.id === this.trackedStationId) ?? null
+      : null;
+
     for (let i = 0; i < this.stations.length; i++) {
       const st = this.stations[i];
       const isActive =
         (closest !== null && closest.meta.id === st.meta.id) ||
-        st.meta.id === this.hoveredStationId;
+        st.meta.id === this.hoveredStationId ||
+        st.meta.id === this.trackedStationId;
       st.updateVisuals(this.elapsed, dt, isActive, i, this.reducedMotion);
+    }
+
+    // Auto-clear radar tracking once the player walks right up to the destination
+    if (closest && this.trackedStationId === closest.meta.id) {
+      this.trackedStationId = null;
+      this.callbacks.onTrackedStationChange?.(null);
+    }
+
+    this.waypointGuide.update(
+      this.elapsed,
+      dt,
+      this.playerPos,
+      this.phase === 'active' && trackedStation ? trackedStation.meta.position : null,
+      trackedStation?.meta.accentHex ?? null,
+      this.reducedMotion,
+    );
+
+    if (this.portalLight) {
+      const hoveredStation = this.hoveredStationId
+        ? this.stations.find((s) => s.meta.id === this.hoveredStationId) ?? null
+        : null;
+      const lightTarget = closest ?? hoveredStation ?? trackedStation;
+      if (lightTarget) {
+        const fx = lightTarget.meta.position.x + Math.sin(lightTarget.meta.facingAngle) * 1.4;
+        const fz = lightTarget.meta.position.z + Math.cos(lightTarget.meta.facingAngle) * 1.4;
+        const isFresh = this.portalLight.intensity < 0.25;
+        if (isFresh) {
+          this.portalLight.position.set(fx, 3.4, fz);
+          this.portalLight.color.set(lightTarget.meta.accentHex);
+        } else {
+          this.portalLight.position.x = THREE.MathUtils.damp(this.portalLight.position.x, fx, 6.0, dt);
+          this.portalLight.position.y = THREE.MathUtils.damp(this.portalLight.position.y, 3.4, 6.0, dt);
+          this.portalLight.position.z = THREE.MathUtils.damp(this.portalLight.position.z, fz, 6.0, dt);
+          this.portalLightColor.set(lightTarget.meta.accentHex);
+          this.portalLight.color.lerp(this.portalLightColor, Math.min(1, dt * 6.0));
+        }
+        const targetIntensity = closest ? 26 : hoveredStation ? 16 : 12;
+        this.portalLight.intensity = THREE.MathUtils.damp(
+          this.portalLight.intensity,
+          targetIntensity,
+          5.0,
+          dt,
+        );
+      } else {
+        this.portalLight.intensity = THREE.MathUtils.damp(this.portalLight.intensity, 0, 4.5, dt);
+      }
     }
 
     if (closest) {
@@ -1366,7 +1685,9 @@ export class CyberCityEngine {
       this.avatar.setExpression('interact');
       if (this.activeNearbyId !== closest.meta.id) {
         this.activeNearbyId = closest.meta.id;
-        this.avatar.triggerReaction('curious');
+        this.avatar.triggerReaction(
+          this.visitedIds.has(closest.meta.id) ? 'revisit' : 'curious',
+        );
         this.callbacks.onNearbyStation(closest.meta);
       }
     } else {
@@ -1377,21 +1698,41 @@ export class CyberCityEngine {
       }
     }
 
-    // Fade intro dimming out & floating red tutorial keycaps away smoothly when active
-    const targetDim = this.phase === 'intro' ? 1.0 : 0.0;
-    this.introDim = THREE.MathUtils.damp(this.introDim, targetDim, 3.6, dt);
+    // Cinematic atmospheric reveal: fog lifts, reflections ignite, keycaps materialize late in pullback
+    const targetDim = this.phase === 'intro' ? 1.0 - this.cinematicCam.state.introReveal : 0.0;
+    this.introDim = THREE.MathUtils.damp(this.introDim, targetDim, 3.2, dt);
     this.reflectorMat.uniforms.uIntroDim.value = this.introDim;
     if (this.scene.fog instanceof THREE.FogExp2) {
-      this.scene.fog.density = THREE.MathUtils.lerp(0.0165, 0.038, this.introDim);
+      this.scene.fog.density = THREE.MathUtils.lerp(0.0165, 0.052, this.introDim);
     }
 
-    this.tutorialGroup.visible = this.introDim > 0.04;
+    // Key sky fill breathes up smoothly as the city pulls out of darkness
+    this.hemiLight.intensity = THREE.MathUtils.lerp(0.85, 0.28, this.introDim);
+
+    // Subtle grazing intro rim duo lights the black avatar close-up, fading cleanly into the city
+    const introRimEnv = this.phase === 'intro' ? 1.0 - this.cinematicCam.state.introReveal * 0.82 : 0.0;
+    const wakeBoost = this.phase === 'intro' ? 0.35 + this.cinematicCam.state.introWake * 0.65 : 0.0;
+    const rimWave = this.reducedMotion ? 1.0 : 0.92 + 0.08 * Math.sin(this.elapsed * 1.9);
+    const targetCyanRim = 5.4 * introRimEnv * wakeBoost * rimWave;
+    const targetCrimsonRim = 6.2 * introRimEnv * wakeBoost * (2.0 - rimWave);
+    this.introRimCyan.intensity = THREE.MathUtils.damp(this.introRimCyan.intensity, targetCyanRim, 5.0, dt);
+    this.introRimCrimson.intensity = THREE.MathUtils.damp(this.introRimCrimson.intensity, targetCrimsonRim, 5.0, dt);
+    this.introRimCyan.position.set(this.playerPos.x - 1.55, 1.75, this.playerPos.z - 0.55);
+    this.introRimCrimson.position.set(this.playerPos.x + 1.55, 1.55, this.playerPos.z + 0.45);
+
+    // Delay floating red tutorial keycaps until camera pulls back past the close-up
+    const keycapShow =
+      this.phase === 'intro'
+        ? THREE.MathUtils.clamp((this.cinematicCam.state.introElapsed - 3.6) / 1.1, 0, 1)
+        : 0.0;
+    const keycapAlpha = keycapShow * (this.phase === 'intro' ? 1.0 : this.introDim);
+    this.tutorialGroup.visible = keycapAlpha > 0.04;
     if (this.tutorialGroup.visible) {
       this.tutorialGroup.position.y = Math.sin(this.elapsed * 2.0) * 0.08;
       this.tutorialGroup.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const mat = (obj as THREE.Mesh).material as THREE.MeshBasicMaterial;
-          if (mat && 'opacity' in mat) mat.opacity = this.introDim * 0.96;
+          if (mat && 'opacity' in mat) mat.opacity = keycapAlpha * 0.92;
         }
       });
     }
@@ -1432,10 +1773,11 @@ export class CyberCityEngine {
         const fb = this.floatingBillboards[i];
         fb.mesh.position.y = fb.baseY + Math.sin(this.elapsed * fb.speed + fb.phase) * 0.14;
       }
-      // Subtle ambient neon lighting intensity breathing
+      // Subtle ambient neon lighting intensity breathing (softly dimmed during close-up Beat 1)
+      const cityLightGain = this.phase === 'intro' ? THREE.MathUtils.lerp(0.28, 1.0, this.cinematicCam.state.introReveal) : 1.0;
       for (let i = 0; i < this.ambientNeonLights.length; i++) {
         const wave = 0.84 + 0.16 * Math.sin(this.elapsed * (0.55 + (i % 3) * 0.18) + i * 1.4);
-        this.ambientNeonLights[i].intensity = this.baseLightIntensities[i] * wave;
+        this.ambientNeonLights[i].intensity = this.baseLightIntensities[i] * wave * cityLightGain;
       }
       // Occasional quiet micro electrical sparks around brackets & stanchions
       if (this.phase === 'active') {
@@ -1451,15 +1793,29 @@ export class CyberCityEngine {
     this.ambientAtmosphere.update(this.elapsed, this.reducedMotion);
     this.volumetricAtmosphere.update(this.elapsed, this.reducedMotion);
 
-    this.cyberRain.update(dt, this.reducedMotion || this.phase === 'intro');
-    this.cyberRain.object.visible = this.phase === 'active';
+    const moteReveal =
+      this.phase === 'intro'
+        ? THREE.MathUtils.clamp(1.0 - Math.max(0, this.cinematicCam.state.introReveal - 0.55) / 0.45, 0, 1) *
+          (0.35 + 0.65 * this.cinematicCam.state.introWake)
+        : 0.0;
+    this.introMotes.update(
+      this.elapsed,
+      this.cinematicCam.state.introReveal,
+      this.reducedMotion ? 0 : moteReveal,
+      this.playerPos,
+      this.reducedMotion,
+    );
+
+    const rainVisible = this.phase === 'active' || this.cinematicCam.state.introReveal > 0.35;
+    this.cyberRain.update(dt, this.reducedMotion || !rainVisible);
+    this.cyberRain.object.visible = rainVisible;
     this.skyTraffic.update(dt, this.reducedMotion);
     this.searchlights.update(this.elapsed, this.reducedMotion);
     this.fxPool.update(dt);
     this.dataStreams.update(dt, this.reducedMotion);
     this.cyberDrones.update(this.elapsed, this.reducedMotion);
     this.skyPortal.update(this.elapsed, this.reducedMotion);
-    this.plazaSonar.update(dt, this.reducedMotion || this.phase === 'intro');
+    this.plazaSonar.update(dt, this.reducedMotion || !rainVisible);
 
     // Rare subtle electric sky surge glow behind the towers (skipped under reduced motion)
     if (this.skyFlashLight && !this.reducedMotion && this.phase === 'active') {
@@ -1473,8 +1829,25 @@ export class CyberCityEngine {
       this.skyFlashLight.intensity = this.flashStrength;
     }
 
-    // Decay triggered screen glitch burst smoothly
+    // Rare restrained digital interference pulse while exploring (skipped during modals/reduced motion)
+    if (!this.reducedMotion && this.phase === 'active' && !this.modalOpen) {
+      this.ambientGlitchTimer -= dt;
+      if (this.ambientGlitchTimer <= 0) {
+        this.ambientGlitchTimer = 15.0 + Math.random() * 10.0;
+        this.glitchIntensity = Math.max(this.glitchIntensity, 0.18 + Math.random() * 0.08);
+      }
+    }
+
+    // Decay triggered screen glitch burst smoothly & breathe selective bloom slightly on surges
     this.glitchIntensity = THREE.MathUtils.damp(this.glitchIntensity, 0, 7.5, dt);
+    if (this.bloomPass) {
+      const wakeBloom =
+        this.phase === 'intro' ? Math.sin(this.cinematicCam.state.introWake * Math.PI) * 0.14 : 0;
+      const targetBloom = this.reducedMotion
+        ? 0.34
+        : 0.46 + wakeBloom + this.glitchIntensity * 0.22 + Math.min(0.12, this.flashStrength * 0.0011);
+      this.bloomPass.strength = THREE.MathUtils.damp(this.bloomPass.strength, targetBloom, 8.0, dt);
+    }
     if (this.postPass) {
       this.postPass.uniforms.uTime.value = this.elapsed;
       this.postPass.uniforms.uGlitch.value = this.glitchIntensity;
@@ -1513,6 +1886,7 @@ export class CyberCityEngine {
     dom.removeEventListener('webglcontextrestored', this.handleContextRestoredBound);
 
     this.ambientAtmosphere.dispose();
+    this.introMotes.dispose();
     this.volumetricAtmosphere.dispose();
     this.cyberRain.dispose();
     this.skyTraffic.dispose();
@@ -1522,6 +1896,7 @@ export class CyberCityEngine {
     this.cyberDrones.dispose();
     this.skyPortal.dispose();
     this.plazaSonar.dispose();
+    this.waypointGuide.dispose();
     this.stations.forEach((s) => s.dispose());
     this.sharedBadges.dispose();
     this.avatar.dispose();

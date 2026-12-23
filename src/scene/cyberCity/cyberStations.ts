@@ -7,6 +7,7 @@ import {
   createGuardianBadgeTexture,
   createStationHoloScreenTexture,
 } from './cyberCityTextures';
+import { createProjectPortal } from './portals/projectPortal';
 
 export interface StationMeta {
   id: string;
@@ -37,6 +38,7 @@ export interface StationHandle {
   hitProxy: THREE.Mesh;
   setVisited: (visited: boolean) => void;
   setHighlighted: (highlighted: boolean) => void;
+  triggerActivation: () => void;
   updateVisuals: (elapsed: number, dt: number, active: boolean, index: number, reducedMotion: boolean) => void;
   dispose: () => void;
 }
@@ -239,6 +241,99 @@ export function createCyberStation(
   geosToDispose.push(borderEdges);
   matsToDispose.push(borderMat);
 
+  // 4a. GPU-driven rising data transmission particles streaming from plinth into screen
+  const packetCount = 28;
+  const pPos = new Float32Array(packetCount * 3);
+  const pSeed = new Float32Array(packetCount);
+  const pSize = new Float32Array(packetCount);
+  const pCol = new Float32Array(packetCount * 3);
+  const cRed = new THREE.Color('#FF0033');
+  const cCyan = new THREE.Color('#22D3EE');
+  const cPurple = new THREE.Color('#A855F7');
+  const cStation = new THREE.Color(meta.accentHex);
+
+  for (let i = 0; i < packetCount; i++) {
+    const spreadX = (((i * 73) % 100) / 100 - 0.5) * (screenW * 0.88);
+    const spreadZ = -0.35 + (((i * 31) % 100) / 100 - 0.5) * 0.72;
+    pPos[i * 3] = spreadX;
+    pPos[i * 3 + 1] = 0.35 + ((i * 47) % 100) / 100 * 4.1;
+    pPos[i * 3 + 2] = spreadZ;
+    pSeed[i] = ((i * 19) % 100) / 100;
+    pSize[i] = 1.6 + (i % 4) * 0.7;
+
+    const palettePick = i % 4 === 0 ? cRed : i % 4 === 1 ? cCyan : i % 4 === 2 ? cPurple : cStation;
+    pCol[i * 3] = palettePick.r;
+    pCol[i * 3 + 1] = palettePick.g;
+    pCol[i * 3 + 2] = palettePick.b;
+  }
+
+  const dataGeo = new THREE.BufferGeometry();
+  dataGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+  dataGeo.setAttribute('aSeed', new THREE.BufferAttribute(pSeed, 1));
+  dataGeo.setAttribute('aSize', new THREE.BufferAttribute(pSize, 1));
+  dataGeo.setAttribute('aColor', new THREE.BufferAttribute(pCol, 3));
+
+  const dataMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uActive: { value: 0 },
+      uBurst: { value: 0 },
+      uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+    },
+    vertexShader: /* glsl */ `
+      attribute float aSeed;
+      attribute float aSize;
+      attribute vec3 aColor;
+      uniform float uTime;
+      uniform float uActive;
+      uniform float uBurst;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      varying float vAlpha;
+
+      void main() {
+        vec3 p = position;
+        float speed = (0.48 + aSeed * 0.65) * (1.0 + uActive * 0.95 + uBurst * 1.8);
+        float hSpan = 4.35;
+        p.y = mod(p.y + uTime * speed, hSpan) + 0.3;
+        p.x += sin(uTime * (1.1 + aSeed) + aSeed * 6.2831) * 0.14;
+
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        float dist = max(1.0, -mv.z);
+        float vFade = smoothstep(0.28, 0.9, p.y) * smoothstep(4.75, 3.8, p.y);
+        vColor = aColor;
+        vAlpha = vFade * (0.35 + uActive * 0.5 + uBurst * 0.55);
+        gl_PointSize = clamp((aSize * 20.0 * uPixelRatio) / dist, 1.6, 12.0);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vec2 c = gl_PointCoord - vec2(0.5);
+        float d = length(vec2(c.x * 1.35, c.y * 0.72));
+        if (d > 0.5) discard;
+        float glow = pow(smoothstep(0.5, 0.0, d), 2.1);
+        gl_FragColor = vec4(vColor * 1.45, vAlpha * glow);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+
+  const dataPackets = new THREE.Points(dataGeo, dataMat);
+  dataPackets.frustumCulled = false;
+  group.add(dataPackets);
+  geosToDispose.push(dataGeo);
+  matsToDispose.push(dataMat);
+
+  // 4b. Futuristic circular portal framing the digital artifact behind the display
+  const portal = createProjectPortal(meta.accentHex, meta.kind === 'about' ? 2.65 : 2.95);
+  portal.group.position.set(0, baseScreenY, -1.02);
+  group.add(portal.group);
+
   // Structural rear stanchions holding the holo frame
   const postGeo = new THREE.BoxGeometry(0.14, 4.9, 0.14);
   const postMat = new THREE.MeshStandardMaterial({
@@ -290,11 +385,15 @@ export function createCyberStation(
   geosToDispose.push(hitGeo);
   matsToDispose.push(hitMat);
 
+  let isVisitedState = false;
+
   const setVisited = (visited: boolean) => {
+    isVisitedState = visited;
     if (visited) {
       guardianBodyMat.color.setHex(0x0ea5e9);
       guardianBodyMat.emissive.setHex(0x06b6d4);
       badgeMat.map = sharedBadgeBlue;
+      portal.triggerBurst();
     } else {
       guardianBodyMat.color.setHex(0xff0a3c);
       guardianBodyMat.emissive.setHex(0xff0033);
@@ -304,12 +403,20 @@ export function createCyberStation(
   };
 
   let hoverBlend = 0;
+  let materializeBurst = 0;
   let scanY = -0.25;
   let scanPause = 0;
 
   const setHighlighted = (highlighted: boolean) => {
     screenMat.uniforms.uHover.value = highlighted ? Math.max(screenMat.uniforms.uHover.value, 0.65) : screenMat.uniforms.uHover.value;
     if (highlighted && scanY < -0.15) scanY = 0;
+  };
+
+  const triggerActivation = () => {
+    portal.triggerBurst();
+    materializeBurst = 1.0;
+    scanY = 0;
+    scanPause = 0;
   };
 
   const updateVisuals = (
@@ -321,18 +428,34 @@ export function createCyberStation(
   ) => {
     const t = reducedMotion ? 0 : elapsed;
     hoverBlend = THREE.MathUtils.damp(hoverBlend, active ? 1.0 : 0.0, 6.5, dt);
+    materializeBurst = THREE.MathUtils.damp(materializeBurst, 0.0, 3.8, dt);
 
     // Subtle holographic vertical float + tiny pitch breath
     screenMesh.position.y = baseScreenY + Math.sin(t * 1.15 + index * 1.3) * 0.085 + hoverBlend * 0.14;
-    screenMesh.scale.setScalar(1.0 + hoverBlend * 0.04);
+    screenMesh.scale.setScalar(1.0 + hoverBlend * 0.04 + materializeBurst * 0.035);
 
-    // Illuminated glowing border & energy beam response
+    // Update futuristic circular portal framing this artifact
+    portal.group.position.y = baseScreenY + Math.sin(t * 1.15 + index * 1.3) * 0.04;
+    portal.update(elapsed, dt, hoverBlend, isVisitedState, reducedMotion);
+
+    // Update rising data transmission particle stream
+    dataMat.uniforms.uTime.value = t;
+    dataMat.uniforms.uActive.value = hoverBlend;
+    dataMat.uniforms.uBurst.value = materializeBurst;
+
+    // Illuminated glowing border, flicker, materialization flare & energy beam response
     screenMat.uniforms.uTime.value = t;
     screenMat.uniforms.uHover.value = hoverBlend;
-    screenMat.uniforms.uBoost.value = 1.0 + hoverBlend * 0.28;
-    borderMat.opacity = 0.42 + hoverBlend * 0.56 + (reducedMotion ? 0 : Math.sin(t * 2.4 + index) * 0.08);
+    screenMat.uniforms.uVisited.value = isVisitedState ? 1.0 : 0.0;
+    screenMat.uniforms.uMaterialize.value = reducedMotion ? 0.0 : materializeBurst;
+    screenMat.uniforms.uBoost.value = 1.0 + hoverBlend * 0.28 + materializeBurst * 0.35;
+    borderMat.opacity =
+      0.44 +
+      hoverBlend * 0.56 +
+      materializeBurst * 0.35 +
+      (reducedMotion ? 0 : Math.sin(t * 2.4 + index) * 0.08);
     beamMat.uniforms.uTime.value = t;
-    beamMat.uniforms.uIntensity.value = 0.24 + hoverBlend * 0.24;
+    beamMat.uniforms.uIntensity.value = 0.24 + hoverBlend * 0.26 + materializeBurst * 0.28;
 
     // Smooth floor interaction ring highlight & pulse
     const ringPulse = reducedMotion ? 1.0 : 1.0 + Math.sin(t * 3.0 + index) * 0.03 * (0.4 + hoverBlend);
@@ -362,6 +485,7 @@ export function createCyberStation(
   };
 
   const dispose = () => {
+    portal.dispose();
     geosToDispose.forEach((g) => g.dispose());
     matsToDispose.forEach((m) => m.dispose());
     texsToDispose.forEach((t) => t.dispose());
@@ -381,6 +505,7 @@ export function createCyberStation(
     hitProxy,
     setVisited,
     setHighlighted,
+    triggerActivation,
     updateVisuals,
     dispose,
   };

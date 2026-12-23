@@ -4,9 +4,10 @@ import { PROJECTS } from '../../data/projects';
 interface WebGLFallbackProps {
   onSelectProject: (slug: string) => void;
   onOpenAbout: () => void;
+  onOpenContact?: () => void;
 }
 
-export function WebGLFallback({ onSelectProject, onOpenAbout }: WebGLFallbackProps) {
+export function WebGLFallback({ onSelectProject, onOpenAbout, onOpenContact }: WebGLFallbackProps) {
   return (
     <div className="cyber-scroll flex h-full w-full flex-col items-center justify-start overflow-y-auto bg-[#07060D] px-6 py-16 text-center">
       <p className="font-mono-tabular text-xs tracking-[0.2em] text-[#22D3EE] uppercase">
@@ -16,7 +17,7 @@ export function WebGLFallback({ onSelectProject, onOpenAbout }: WebGLFallbackPro
         VINEET © 26’
       </h1>
       <p className="mt-3 max-w-xl text-sm leading-[1.65] text-[#CBD5E1]">
-        Hardware or browser WebGL rendering is unavailable on this device, so the 3D city is running in direct terminal access mode. Explore all five verified projects and profile dossier below.
+        Hardware or browser WebGL rendering is unavailable on this device, so the 3D city is running in direct terminal access mode. Explore all five verified projects, profile dossier, and contact channels below.
       </p>
 
       <div className="mt-8 grid w-full max-w-3xl grid-cols-1 gap-3 text-left sm:grid-cols-2">
@@ -51,10 +52,20 @@ export function WebGLFallback({ onSelectProject, onOpenAbout }: WebGLFallbackPro
             About Vineet & Resume
           </span>
           <span className="mt-1.5 text-xs leading-[1.55] text-[#94A3B8]">
-            VIT Pune (CGPA 8.41), MAA Meditation & Wellness Internship, skills, portrait & PDF resume.
+            VIT Pune (CGPA 8.41), MAA Meditation & Wellness Internship, skills constellation, timeline & PDF resume.
           </span>
         </button>
       </div>
+
+      {onOpenContact && (
+        <button
+          type="button"
+          onClick={onOpenContact}
+          className="mt-6 min-h-[42px] border border-[#22D3EE]/60 bg-[#22D3EE]/12 px-6 py-2 font-mono-tabular text-xs font-bold tracking-[0.1em] text-[#22D3EE] uppercase transition-colors hover:bg-[#22D3EE] hover:text-[#07060D]"
+        >
+          Open Contact Terminal
+        </button>
+      )}
     </div>
   );
 }

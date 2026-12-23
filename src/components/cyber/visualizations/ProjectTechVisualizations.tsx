@@ -41,6 +41,7 @@ function VoiceAgentVisualization({ accentHex }: { accentHex: string }) {
   const [cancelledCount, setCancelledCount] = useState(0);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const bargeTimersRef = useRef<number[]>([]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -114,12 +115,22 @@ function VoiceAgentVisualization({ accentHex }: { accentHex: string }) {
     return () => cancelAnimationFrame(rafId);
   }, [accentHex, reducedMotion]);
 
+  useEffect(() => {
+    return () => {
+      bargeTimersRef.current.forEach((id) => window.clearTimeout(id));
+      bargeTimersRef.current = [];
+    };
+  }, []);
+
   const simulateBargeIn = () => {
+    bargeTimersRef.current.forEach((id) => window.clearTimeout(id));
+    bargeTimersRef.current = [];
     setState('interrupted');
     setGeneration((g) => g + 1);
     setCancelledCount((c) => c + 1);
-    window.setTimeout(() => setState('recovering'), 650);
-    window.setTimeout(() => setState('speaking'), 1450);
+    const t1 = window.setTimeout(() => setState('recovering'), 650);
+    const t2 = window.setTimeout(() => setState('speaking'), 1450);
+    bargeTimersRef.current = [t1, t2];
   };
 
   return (
